@@ -5,8 +5,8 @@
 ; person double-clicks, and it puts Concat in the Start menu and can take
 ; it out again. Everything it needs is handed in on the command line:
 ;
-;   iscc /DVersion=0.2.12 /DArch=x64compatible /DSuffix=x86_64 ^
-;        /DStage=C:\...\stage\Concat-0.2.12-windows-x86_64 /DOut=C:\...\stage ^
+;   iscc /DVersion=0.2.13 /DArch=x64compatible /DSuffix=x86_64 ^
+;        /DStage=C:\...\stage\Concat-0.2.13-windows-x86_64 /DOut=C:\...\stage ^
 ;        assets\windows\concat.iss
 ;
 ; Arch is Inno's own word for the machine: x64compatible for the x86_64
@@ -87,6 +87,7 @@ Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 Name: "chinesetraditional"; MessagesFile: "languages\ChineseTraditional.isl"
 Name: "korean"; MessagesFile: "languages\Korean.isl"
 Name: "croatian"; MessagesFile: "languages\Croatian.isl"
+Name: "hungarian"; MessagesFile: "compiler:Languages\Hungarian.isl"
 Name: "farsi"; MessagesFile: "languages\Farsi.isl"
 Name: "dutch"; MessagesFile: "compiler:Languages\Dutch.isl"
 Name: "hebrew"; MessagesFile: "compiler:Languages\Hebrew.isl"

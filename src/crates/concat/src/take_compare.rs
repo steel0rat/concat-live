@@ -5,10 +5,13 @@ mod model;
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::Arc;
 
-use concat_project::model::MediaItem;
+use concat_doc::Tick;
+use concat_doc::model::{Media, MediaId};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
+use crate::doc_view::{self, Kind};
 use crate::host::{self, Shell};
 use crate::i18n::t;
 use crate::studio::Studio;
@@ -20,22 +23,22 @@ const SOURCE_CARD: &str = "take-comparison";
 struct Comparison {
     epoch: u64,
     slot: TakeSlot,
-    offered: Vec<String>,
-    alternative: Option<MediaItem>,
-    source_start: f64,
+    offered: Vec<MediaId>,
+    alternative: Option<(MediaId, Arc<Media>)>,
+    source_start: Tick,
     showing_alternative: bool,
 }
 
 impl Comparison {
     fn is_current(&self, studio: &Studio) -> bool {
-        let project = studio.project();
+        let doc = studio.committed();
         self.epoch == host::project_epoch()
-            && self.slot.matches(project)
-            && !studio.locked(&self.slot.clip.track_id)
+            && self.slot.matches(doc)
+            && !studio.lane_locked(self.slot.clip.lane)
             && self
                 .alternative
                 .as_ref()
-                .is_none_or(|media| project.media_by_id(&media.id) == Some(media))
+                .is_none_or(|(id, media)| doc.media.get(*id) == Some(media))
     }
 }
 
@@ -66,24 +69,21 @@ pub(crate) fn bind(app: &App) {
 }
 
 pub(crate) fn available(studio: &Studio, clip_id: &str) -> bool {
-    !studio.meters.phone
-        && studio.clip(clip_id).is_some_and(|clip| {
-            matches!(
-                clip.kind,
-                concat_project::model::ClipKind::Video | concat_project::model::ClipKind::Audio
-            )
-        })
+    !studio.meters.phone && matches!(studio.kind_by(clip_id), Kind::Video | Kind::Audio)
 }
 
 pub(crate) fn open(studio: &mut Studio, clip_id: &str) {
-    let slot = match TakeSlot::capture(studio.project(), clip_id) {
+    let slot = doc_view::parse(clip_id)
+        .ok_or(TakeError::Stale)
+        .and_then(|id| TakeSlot::capture(studio.committed(), id));
+    let slot = match slot {
         Ok(slot) => slot,
         Err(error) => {
             studio.notify(&message(error), true);
             return;
         }
     };
-    if studio.locked(&slot.clip.track_id) {
+    if studio.lane_locked(slot.clip.lane) {
         studio.notify(&t("takeCompare.locked"), true);
         return;
     }
@@ -98,23 +98,20 @@ pub(crate) fn open(studio: &mut Studio, clip_id: &str) {
         }
     }
 
-    let offered: Vec<_> = studio
-        .project()
-        .media
-        .iter()
-        .filter(|media| slot.accepts(media))
+    let offered: Vec<_> = doc_view::bin(studio.committed())
+        .filter(|(id, media)| slot.accepts(*id, media))
         .collect();
     let names: Vec<SharedString> = offered
         .iter()
-        .map(|media| media.name.as_str().into())
+        .map(|(_, media)| media.name.as_str().into())
         .collect();
-    let ids = offered.iter().map(|media| media.id.clone()).collect();
+    let ids = offered.iter().map(|(id, _)| *id).collect();
     let active = Comparison {
         epoch: host::project_epoch(),
         slot,
         offered: ids,
         alternative: None,
-        source_start: 0.0,
+        source_start: Tick::ZERO,
         showing_alternative: false,
     };
     Shell::with(|_, app| {
@@ -163,18 +160,17 @@ fn choose(studio: &mut Studio, app: &App, index: i32) {
             .ok_or(TakeError::Stale)?;
         let id = usize::try_from(index)
             .ok()
-            .and_then(|index| active.offered.get(index));
-        let media = id
-            .and_then(|id| studio.project().media_by_id(id))
+            .and_then(|index| active.offered.get(index).copied())
             .ok_or(TakeError::Stale)?;
-        active.alternative = Some(media.clone());
-        active.source_start = 0.0;
-        active.slot.limit(media)
+        let media = studio.committed().media.get(id).ok_or(TakeError::Stale)?;
+        active.alternative = Some((id, Arc::clone(media)));
+        active.source_start = Tick::ZERO;
+        active.slot.limit(id, media)
     });
     ui.set_choice(index);
     ui.set_source_start(0.0);
     ui.set_ready(selected.is_ok());
-    ui.set_max_start(selected.as_ref().map_or(0.0, |seconds| *seconds) as f32);
+    ui.set_max_start(selected.as_ref().map_or(0.0, |at| at.display_seconds()) as f32);
     match selected {
         Ok(_) => audition(studio, app, true),
         Err(error) => {
@@ -185,17 +181,17 @@ fn choose(studio: &mut Studio, app: &App, index: i32) {
 }
 
 fn change_start(studio: &mut Studio, app: &App, start: f32) {
-    if !start.is_finite() {
+    let Some(start) = Tick::from_display_seconds(f64::from(start)) else {
         app.global::<TakeCompare>()
             .set_error(t("takeCompare.invalidInPoint").into());
         return;
-    }
+    };
     let show = ACTIVE.with(|state| {
         let mut state = state.borrow_mut();
         let active = state.as_mut().filter(|active| active.is_current(studio))?;
-        let alternative = active.alternative.as_ref()?;
-        let limit = active.slot.limit(alternative).ok()?;
-        active.source_start = f64::from(start).clamp(0.0, limit);
+        let (id, media) = active.alternative.as_ref()?;
+        let limit = active.slot.limit(*id, media).ok()?;
+        active.source_start = start.clamp(Tick::ZERO, limit);
         Some(active.showing_alternative)
     });
     if show == Some(true) {
@@ -212,15 +208,17 @@ fn audition(studio: &mut Studio, app: &App, alternative: bool) {
             .filter(|active| active.is_current(studio))
             .ok_or(TakeError::Stale)?;
         let (media, replacement) = if alternative {
-            let media = active.alternative.as_ref().ok_or(TakeError::Incompatible)?;
-            (media, Some((media, active.source_start)))
+            let (id, media) = active.alternative.as_ref().ok_or(TakeError::Incompatible)?;
+            (media, Some((*id, media.as_ref(), active.source_start)))
         } else {
             (&active.slot.original, None)
         };
         let clip = &active.slot.clip;
+        let start = doc_view::start_s(clip);
+        let duration = doc_view::len_s(clip);
         let at = f64::from(studio.playhead);
-        let mut cursor = if (clip.start..clip.start + clip.duration).contains(&at) {
-            at - clip.start
+        let mut cursor = if (start..start + duration).contains(&at) {
+            at - start
         } else {
             0.0
         };
@@ -230,10 +228,11 @@ fn audition(studio: &mut Studio, app: &App, alternative: bool) {
             .as_ref()
             .filter(|source| source.card == SOURCE_CARD)
         {
-            cursor = source.time.min((clip.duration - 1e-3).max(0.0));
+            cursor = source.time.min((duration - 1e-3).max(0.0));
             playing = source.playing;
         }
-        let scratch = active.slot.preview_project(studio.project(), replacement)?;
+        let doc = studio.session.as_ref().ok_or(TakeError::Stale)?.document();
+        let scratch = active.slot.preview_project(&doc, replacement)?;
         Ok((scratch, media.clone(), cursor, playing))
     });
     let (scratch, media, at, playing) = match plan {
@@ -262,6 +261,7 @@ fn audition(studio: &mut Studio, app: &App, alternative: bool) {
 }
 
 fn apply(studio: &mut Studio, app: &App) -> bool {
+    studio.flush_commit();
     let ui = app.global::<TakeCompare>();
     let plan = ACTIVE.with(|state| {
         let state = state.borrow();
@@ -269,15 +269,14 @@ fn apply(studio: &mut Studio, app: &App) -> bool {
             .as_ref()
             .filter(|active| active.is_current(studio))
             .ok_or(TakeError::Stale)?;
-        let alternative = active.alternative.as_ref().ok_or(TakeError::Incompatible)?;
-        Ok((
+        let (id, media) = active.alternative.as_ref().ok_or(TakeError::Incompatible)?;
+        let (command, at) =
             active
                 .slot
-                .replacement(studio.project(), alternative, active.source_start)?,
-            alternative.clone(),
-        ))
+                .replacement(studio.committed(), *id, media, active.source_start)?;
+        Ok((active.slot.clone(), *id, Arc::clone(media), command, at))
     });
-    let (command, media) = match plan {
+    let (slot, id, media, command, at) = match plan {
         Ok(plan) => plan,
         Err(error) => {
             ui.set_error(message(error).into());
@@ -288,7 +287,16 @@ fn apply(studio: &mut Studio, app: &App) -> bool {
         ui.set_error(t("takeCompare.missing").into());
         return false;
     }
-    if studio.try_apply(command).is_err() {
+    if let Err(error) = studio.try_apply_checked(command, |before, after| {
+        if !slot.matches(before) || before.media.get(id) != Some(&media) {
+            return Err(t("takeCompare.stale"));
+        }
+        if !slot.is_replacement(after, id, at) {
+            return Err(t("takeCompare.invalidInPoint"));
+        }
+        Ok(())
+    }) {
+        log::warn!("Could not replace the compared take: {error}");
         ui.set_error(t("takeCompare.applyFailed").into());
         return false;
     }
@@ -296,7 +304,7 @@ fn apply(studio: &mut Studio, app: &App) -> bool {
     true
 }
 
-fn exists(studio: &Studio, media: &MediaItem) -> bool {
+fn exists(studio: &Studio, media: &Media) -> bool {
     studio
         .session
         .as_ref()
@@ -335,5 +343,6 @@ fn message(error: TakeError) -> String {
         TakeError::InvalidInPoint => t("takeCompare.invalidInPoint"),
         TakeError::TooShort => t("takeCompare.tooShort"),
         TakeError::MissingStream => t("takeCompare.missingStream"),
+        TakeError::Preview => t("takeCompare.previewFailed"),
     }
 }

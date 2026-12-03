@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! AppKit drops into the existing winit content view.
+//! AppKit drops into the existing winit content view and image paste from the clipboard.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -11,10 +11,11 @@ use i_slint_core::items::{AllowedDragActions, DragAction, DropEvent};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, ProtocolObject, Sel};
 use objc2::sel;
 use objc2_app_kit::{
-    NSDragOperation, NSDraggingInfo, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString,
+    NSBitmapImageFileType, NSBitmapImageRep, NSDragOperation, NSDraggingInfo, NSPasteboard,
+    NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
     NSView,
 };
-use objc2_foundation::{NSArray, NSPoint, NSString, NSURL};
+use objc2_foundation::{NSArray, NSDictionary, NSPoint, NSString, NSURL};
 use slint::private_unstable_api::re_exports::{DataTransfer, WindowAdapter, WindowInner};
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -138,7 +139,7 @@ fn receiver(view: &NSView) -> Option<Rc<Receiver>> {
     })
 }
 
-fn read_data(board: &NSPasteboard) -> DataTransfer {
+fn file_paths(board: &NSPasteboard) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(items) = board.pasteboardItems() {
         for item in items.iter() {
@@ -161,6 +162,61 @@ fn read_data(board: &NSPasteboard) -> DataTransfer {
         }));
     }
 
+    paths
+}
+
+pub(crate) enum ClipboardPhotos {
+    Files(Vec<PathBuf>),
+    Encoded(Vec<u8>),
+}
+
+pub(crate) fn clipboard_photos() -> Result<Option<ClipboardPhotos>, ()> {
+    read_clipboard_photos(&NSPasteboard::generalPasteboard())
+}
+
+fn read_clipboard_photos(board: &NSPasteboard) -> Result<Option<ClipboardPhotos>, ()> {
+    const MAX_BYTES: usize = 128 * 1024 * 1024;
+
+    let paths = file_paths(board);
+    if !paths.is_empty() {
+        return Ok(Some(ClipboardPhotos::Files(paths)));
+    }
+
+    // SAFETY: AppKit supplies these constants for the life of the process.
+    let (png, tiff) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
+    let jpeg = NSString::from_str("public.jpeg");
+    if let Some(data) = board.dataForType(png).or_else(|| board.dataForType(&jpeg)) {
+        return (0 < data.length() && data.length() <= MAX_BYTES)
+            .then(|| Some(ClipboardPhotos::Encoded(data.to_vec())))
+            .ok_or(());
+    }
+
+    let Some(data) = board.dataForType(tiff) else {
+        return Ok(None);
+    };
+    if data.length() == 0 || data.length() > MAX_BYTES {
+        return Err(());
+    }
+    let bitmap = NSBitmapImageRep::imageRepWithData(&data).ok_or(())?;
+    if bitmap.pixelsWide() <= 0
+        || bitmap.pixelsHigh() <= 0
+        || bitmap.pixelsWide().saturating_mul(bitmap.pixelsHigh()) > 64_000_000
+    {
+        return Err(());
+    }
+    // SAFETY: an empty properties dictionary supplies no values of the wrong type.
+    let data = unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }
+    .ok_or(())?;
+    if data.length() == 0 || data.length() > MAX_BYTES {
+        return Err(());
+    }
+    Ok(Some(ClipboardPhotos::Encoded(data.to_vec())))
+}
+
+fn read_data(board: &NSPasteboard) -> DataTransfer {
+    let paths = file_paths(board);
     let mut data = DataTransfer::default();
     if !paths.is_empty() {
         data.set_file_paths(paths);
@@ -300,4 +356,43 @@ extern "C-unwind" fn perform_drop(view: &NSView, _: Sel, info: &DraggingInfo) ->
         return Bool::YES;
     }
     Bool::new(accepted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_foundation::NSData;
+    use std::io::Cursor;
+
+    #[test]
+    fn mac_clipboard_paste_reads_png_and_tiff_without_claiming_plain_text() {
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        board.clearContents();
+        assert!(board.setString_forType(&NSString::from_str("Текст"), string_type()));
+        assert!(matches!(read_clipboard_photos(&board), Ok(None)));
+
+        let mut png_data = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(7, 5)
+            .write_to(&mut png_data, image::ImageFormat::Png)
+            .expect("encode test image");
+        let png_data = NSData::with_bytes(png_data.get_ref());
+        let bitmap = NSBitmapImageRep::imageRepWithData(&png_data).expect("bitmap");
+        let tiff_data = bitmap.TIFFRepresentation().expect("TIFF");
+        // SAFETY: AppKit supplies these constants for the life of the process.
+        for (kind, data) in unsafe {
+            [
+                (NSPasteboardTypePNG, &*png_data),
+                (NSPasteboardTypeTIFF, &*tiff_data),
+            ]
+        } {
+            board.clearContents();
+            assert!(board.setData_forType(Some(data), kind));
+            let Ok(Some(ClipboardPhotos::Encoded(bytes))) = read_clipboard_photos(&board) else {
+                panic!("expected an encoded clipboard photo");
+            };
+            let photo = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .expect("valid PNG");
+            assert_eq!((photo.width(), photo.height()), (7, 5));
+        }
+    }
 }

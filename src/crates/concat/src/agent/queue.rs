@@ -394,7 +394,11 @@ impl AgentPane {
             };
             rows.push(AgentQueueItem {
                 id: task.id.to_string().into(),
-                prompt: cap(&task.text).into(),
+                prompt: if task.text.trim().is_empty() && !task.files.is_empty() {
+                    t("chatUi.photo").into()
+                } else {
+                    cap(&task.text).into()
+                },
                 status: task.phase.label().into(),
                 detail: detail.into(),
                 pending,
@@ -430,7 +434,7 @@ impl AgentPane {
         let Some(app) = self.ui.upgrade() else { return };
         let global = app.global::<Agent>();
         let text = global.get_draft().to_string();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && !global.get_has_photo() {
             return;
         }
         let timeline = global
@@ -606,6 +610,8 @@ impl AgentPane {
         let current = global.get_draft();
         let text = if current.is_empty() {
             task.text
+        } else if task.text.trim().is_empty() {
+            current.to_string()
         } else {
             format!("{}\n\n{current}", task.text)
         };
@@ -717,10 +723,9 @@ impl AgentPane {
             Shell::with(|shell, _| {
                 if let Ok(studio) = shell.studio.try_borrow()
                     && studio.session.is_some()
-                    && task
-                        .timeline
-                        .as_deref()
-                        .is_none_or(|id| studio.timeline().id == id)
+                    && task.timeline.as_deref().is_none_or(|id| {
+                        crate::doc_view::showing(studio.committed()) == id.parse().ok()
+                    })
                 {
                     scope = task
                         .bounds
@@ -733,6 +738,7 @@ impl AgentPane {
         Ok(PreparedTurn {
             detail: task.detail.clone(),
             label: task.label.clone(),
+            photos: self.photo_paths(&task.files),
             scope: scope?,
         })
     }

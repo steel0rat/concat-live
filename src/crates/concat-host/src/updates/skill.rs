@@ -206,7 +206,11 @@ pub fn prepare(
         &root(dirs).join("downloads"),
         cancel,
         progress,
-    )?;
+    )
+    .map_err(|halt| {
+        halt.into_failure()
+            .unwrap_or_else(|| super::CANCELLED.to_owned())
+    })?;
     let bytes = std::fs::read(&archive)
         .map_err(|error| format!("could not read the skill archive: {error}"))?;
     let entries = audit_archive(&bytes)?;

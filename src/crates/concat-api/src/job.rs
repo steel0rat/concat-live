@@ -102,13 +102,52 @@ impl Book {
                 status.frame = status.total;
                 status.fraction = 1.0;
             }
-            Event::ExportFailed { error, .. } => {
+            Event::ExportFailed { error, .. }
+            | Event::CaptionsFailed { error, .. }
+            | Event::ModelsFailed { error, .. }
+            | Event::SpeechFailed { error, .. }
+            | Event::ReverseFailed { error, .. } => {
                 status.state = if error.code == ErrorCode::Cancelled {
                     JobState::Cancelled
                 } else {
                     JobState::Failed
                 };
                 status.error = Some(error.clone());
+            }
+            Event::CaptionsProgress {
+                stage, fraction, ..
+            } => {
+                status.stage = Some(stage.clone());
+                status.fraction = f64::from(*fraction).clamp(0.0, 1.0);
+            }
+            Event::CaptionsDone { .. } | Event::ModelsDone { .. } => {
+                status.state = JobState::Done;
+                status.fraction = 1.0;
+            }
+            Event::SpeechDone { file, .. } | Event::ReverseDone { file, .. } => {
+                status.state = JobState::Done;
+                status.output = file.clone();
+                status.fraction = 1.0;
+            }
+            Event::SpeechProgress {
+                stage, fraction, ..
+            } => {
+                status.stage = Some(stage.clone());
+                status.fraction = f64::from(*fraction).clamp(0.0, 1.0);
+            }
+            Event::ReverseProgress { fraction, .. } => {
+                status.stage = Some("reversing".to_owned());
+                status.fraction = f64::from(*fraction).clamp(0.0, 1.0);
+            }
+            Event::ModelsProgress {
+                received, total, ..
+            } => {
+                status.stage = Some("download".to_owned());
+                status.fraction = if *total > 0 {
+                    (*received as f64 / *total as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
             }
         }
         if status.state != JobState::Running {
@@ -146,6 +185,11 @@ impl Book {
                 .find(|status| status.job == job)
                 .cloned()
         })
+    }
+
+    /// How many jobs are running: begun and not yet finished.
+    pub(crate) fn running(&self) -> usize {
+        self.inner().running.len()
     }
 
     /// Raises every running job's stop flag. How many there were.
@@ -227,13 +271,16 @@ mod tests {
     fn cancel_all_raises_only_the_running_flags_and_a_cancel_is_its_own_state() {
         let book = Book::default();
         let flag = begun(&book, "j1");
+        assert_eq!(book.running(), 1);
         assert_eq!(book.cancel_all(), 1);
         assert!(flag.load(Ordering::Relaxed));
+        assert_eq!(book.running(), 1, "running until it says it ended");
         book.record(&Event::ExportFailed {
             job: "j1".to_owned(),
             path: "/p".to_owned(),
             error: ApiError::new(ErrorCode::Cancelled, "The export was cancelled"),
         });
+        assert_eq!(book.running(), 0);
         assert_eq!(book.status("j1").expect("known").state, JobState::Cancelled);
     }
 

@@ -20,11 +20,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use concat_core::Halt;
+use concat_doc::commands::{Command, ItemPatch};
+use concat_doc::model::{ItemId, Media, MediaId, MediaOrigin};
 use concat_host::media::{self, MediaSummary};
 use concat_host::voices::{self, Heard, SavedVoice};
-use concat_project::Command;
-use concat_project::commands::ClipPatch;
-use concat_project::model::{AppliedFilter, ClipKind, MediaItem, MediaOrigin};
+
+use crate::doc_view::{self, Kind};
 use concat_speech::JobStage;
 use concat_speech::tts::{
     CHATTERBOX_CLONE, Family, Reference, VoiceInfo, family_of, is_clone, voice_family,
@@ -39,7 +41,7 @@ use crate::panes::captions::CHARS_PER_SECOND;
 use crate::panes::pace::{Pace, Stage, Timings};
 use crate::panes::settings::installed;
 use crate::studio::Studio;
-use crate::ui::{NewVoiceData, SpeechSheetData};
+use crate::ui::{NewVoiceData, PaneKind, SpeechSheetData};
 
 /// The default Chatterbox voice: Elizabeth, the first recording Concat
 /// carries.
@@ -98,6 +100,11 @@ pub enum VoiceChoice {
     Saved(String),
     /// A style, by its row of [`STYLES`].
     Style(usize),
+}
+
+/// How long a recording runs, in seconds; nothing when its file did not say.
+fn length_of(media: &Media) -> f64 {
+    media.length.map_or(0.0, doc_view::len_secs)
 }
 
 /// Seconds a model takes to read one second of speech, before a read with
@@ -165,7 +172,7 @@ pub enum SpeechMsg {
     Progress(JobStage),
     /// The synthesiser's worker is done: the file it wrote, probed, or
     /// why not.
-    Finished(Box<Result<MediaSummary, String>>),
+    Finished(Box<Result<MediaSummary, Halt>>),
 }
 
 /// The Voices shelf's New voice sheet: a recording from the system's
@@ -253,6 +260,49 @@ pub struct SpeechPane {
     pictures: std::cell::RefCell<std::collections::HashMap<String, slint::Image>>,
 }
 
+/// On a desk with room in its dock, Text to speech is a pane of it, as
+/// Keyframes is; on a phone or in the compact dock it is a sheet. The pane
+/// being in the dock and the tool being open are one fact there, kept so
+/// from whichever side moved: the tool opened or closed (the tray's Speak,
+/// the menu, the Voices shelf, the sheet's ×), or the dock changed by hand
+/// (the switcher put the pane in, took it out, or swapped it away).
+impl Studio {
+    /// After the tool was opened or closed, or the window crossed
+    /// `COMPACT_WIDTH`: an open tool gets its pane where there is room for
+    /// one, and a closed one gives its pane back. A dock of one seat keeps
+    /// it, as a window with no seats has nowhere to put anything back.
+    pub(crate) fn speech_to_dock(&mut self) {
+        let docked = self.dock.contains(PaneKind::Speech);
+        if self.speech.open && !docked && !self.compact && !self.meters.phone {
+            crate::add_pane(self, PaneKind::Speech);
+        } else if !self.speech.open
+            && docked
+            && matches!(self.dock, crate::dock::Dock::Split { .. })
+            && let Some(path) = self.dock.path_of(PaneKind::Speech)
+        {
+            self.dock.remove_leaf(&path);
+        }
+        self.speech_docked = self.dock.contains(PaneKind::Speech);
+        if self.speech_docked != docked {
+            self.remember_layout_soon();
+        }
+    }
+
+    /// After the dock changed by hand: a pane put in opens the tool on what
+    /// is selected, the way the menu does, and one taken out puts the tool
+    /// away. A read under way goes on either way, and shows again with the
+    /// pane.
+    pub(crate) fn speech_from_dock(&mut self) {
+        let docked = self.dock.contains(PaneKind::Speech);
+        if docked && !self.speech.open {
+            self.handle(Msg::Speech(SpeechMsg::Open));
+        } else if !docked && self.speech_docked && self.speech.open {
+            self.speech.open = false;
+        }
+        self.speech_docked = self.dock.contains(PaneKind::Speech);
+    }
+}
+
 impl SpeechPane {
     /// Applies one message. The studio is the rest of the window; while
     /// this runs the studio's copy of the pane is a blank it must not read.
@@ -262,11 +312,11 @@ impl SpeechPane {
             // asked for again: closing it never stopped the reading.
             SpeechMsg::Open if self.running => self.open = true,
             SpeechMsg::Open => {
-                let title = studio
-                    .sole_selection()
-                    .and_then(|id| studio.clip(&id))
-                    .filter(|clip| clip.kind == ClipKind::Text)
-                    .cloned();
+                let title = studio.sole_selection().and_then(|id| {
+                    let clip = studio.clip(&id)?;
+                    let words = doc_view::title(clip)?.content.clone();
+                    Some((id, words))
+                });
                 let installed = installed(&studio.settings.voices);
                 let model = installed.iter().position(|model| model.active).unwrap_or(0);
                 let family = installed
@@ -275,10 +325,8 @@ impl SpeechPane {
                     .unwrap_or_default();
                 *self = SpeechPane {
                     open: true,
-                    clip: title.as_ref().map(|clip| clip.id.clone()),
-                    text: title
-                        .and_then(|clip| clip.text.map(|text| text.content))
-                        .unwrap_or_default(),
+                    clip: title.as_ref().map(|(id, _)| id.clone()),
+                    text: title.map(|(_, words)| words).unwrap_or_default(),
                     voice: 0,
                     model,
                     family,
@@ -472,39 +520,36 @@ impl SpeechPane {
                     Ok(summary) => {
                         // Marked as read aloud: the bin shelves it under
                         // Generated › Speech, apart from the imports.
-                        let mut item = summary.to_new_media();
-                        item.origin = Some(MediaOrigin::Speech);
-                        let created = studio.apply(Command::AddMedia { item });
-                        let media_id = created.or_else(|| {
-                            studio
-                                .project()
-                                .media
-                                .iter()
-                                .find(|item| item.path == summary.path)
-                                .map(|item| item.id.clone())
+                        let mut media = summary.to_new_media();
+                        media.origin = Some(MediaOrigin::Speech);
+                        let created = studio.apply(Command::AddMedia { media });
+                        let media_id = created.and_then(|id| id.typed::<MediaId>()).or_else(|| {
+                            doc_view::media_at_path(studio.committed(), &summary.path)
+                                .map(|(id, _)| id)
                         });
                         self.open = false;
-                        if let Some(media_id) = media_id {
+                        if let Some(media) = media_id {
                             let clip = studio.apply(Command::AddClipAtFirstFree {
-                                media_id,
-                                start: self.landing,
+                                media,
+                                start: doc_view::tick(self.landing),
                             });
                             // In a style: its effects on the clip, as the
                             // library would put them there.
-                            if let (Some(clip_id), Some(style)) =
-                                (clip, self.style.and_then(|row| STYLES.get(row)))
-                            {
+                            if let (Some(item), Some(style)) = (
+                                clip.and_then(|id| id.typed::<ItemId>()),
+                                self.style.and_then(|row| STYLES.get(row)),
+                            ) {
                                 studio.apply(Command::UpdateClip {
-                                    clip_id,
-                                    patch: ClipPatch {
+                                    item,
+                                    patch: ItemPatch {
                                         filters: Some(
                                             style
                                                 .effects
                                                 .iter()
-                                                .map(|id| AppliedFilter::new(*id))
+                                                .map(|id| doc_view::new_effect(id))
                                                 .collect(),
                                         ),
-                                        ..ClipPatch::default()
+                                        ..ItemPatch::default()
                                     },
                                 });
                             }
@@ -512,10 +557,10 @@ impl SpeechPane {
                         }
                     }
                     // Asked for: the sheet is already on its way down.
-                    Err(error) if error.contains("cancel") => self.open = false,
+                    Err(Halt::Cancelled) => self.open = false,
                     // Closed while it ran: the panel is not there to say
                     // it, so the notice does, and the panel too next time.
-                    Err(error) => {
+                    Err(Halt::Failed(error)) => {
                         if !self.open {
                             studio.notify(&error, true);
                         }
@@ -569,7 +614,7 @@ impl SpeechPane {
                 self.message = t("speech.pickSampleVoice");
                 return;
             };
-            let start = self.reference_offset(sample.duration.unwrap_or(0.0));
+            let start = self.reference_offset(length_of(&sample));
             (
                 voice,
                 Some(Reference {
@@ -601,7 +646,7 @@ impl SpeechPane {
             .clip
             .as_ref()
             .and_then(|id| studio.clip(id))
-            .map(|clip| clip.start)
+            .map(doc_view::start_s)
             .unwrap_or(f64::from(studio.playhead));
         // The read as the bar lays it out: the model loaded unless it
         // still is, the recording the voice comes from read in (the
@@ -646,7 +691,7 @@ impl SpeechPane {
                     });
                 })?;
                 let summary = media::probe(&spoken.path)?;
-                Ok::<_, String>(summary)
+                Ok::<_, Halt>(summary)
             },
             |studio, _, _, result| {
                 studio.handle(Msg::Speech(SpeechMsg::Finished(Box::new(result))))
@@ -709,18 +754,17 @@ impl SpeechPane {
 
     /// The recordings a voice can be taken from: everything in the bin with
     /// sound in it, in the bin's order.
-    pub fn samples<'a>(&self, studio: &'a Studio) -> Vec<&'a MediaItem> {
-        studio
-            .project()
-            .media
-            .iter()
-            .filter(|item| item.has_audio)
+    pub fn samples<'a>(&self, studio: &'a Studio) -> Vec<(MediaId, &'a Media)> {
+        doc_view::bin(studio.committed())
+            .filter(|(_, item)| item.has_sound)
             .collect()
     }
 
     /// The chosen sample.
-    fn sample_media<'a>(&self, studio: &'a Studio) -> Option<&'a MediaItem> {
-        self.samples(studio).get(self.sample).copied()
+    fn sample_media<'a>(&self, studio: &'a Studio) -> Option<&'a Media> {
+        self.samples(studio)
+            .get(self.sample)
+            .map(|(_, media)| *media)
     }
 
     /// The row to open the sample list on: the selected clip's recording,
@@ -729,12 +773,9 @@ impl SpeechPane {
         studio
             .sole_selection()
             .and_then(|id| studio.clip(&id))
-            .filter(|clip| clip.kind == ClipKind::Video || clip.kind == ClipKind::Audio)
-            .and_then(|clip| {
-                self.samples(studio)
-                    .iter()
-                    .position(|item| item.id == clip.media_id)
-            })
+            .filter(|clip| matches!(studio.kind(clip), Kind::Video | Kind::Audio))
+            .and_then(doc_view::media_id)
+            .and_then(|media| self.samples(studio).iter().position(|(id, _)| *id == media))
             .unwrap_or(0)
     }
 
@@ -873,7 +914,7 @@ impl SpeechPane {
     pub fn sample_rows(&self, studio: &Studio) -> Vec<SharedString> {
         self.samples(studio)
             .iter()
-            .map(|item| item.name.as_str().into())
+            .map(|(_, item)| item.name.as_str().into())
             .collect()
     }
 
@@ -883,16 +924,10 @@ impl SpeechPane {
     pub fn sample_wave_rows(&self, studio: &Studio) -> Vec<SharedString> {
         self.samples(studio)
             .iter()
-            .map(|item| match studio.peaks.get(&item.id) {
-                Some(peaks) => wave_path(
-                    peaks,
-                    0.0,
-                    item.duration.unwrap_or(0.0) as f32,
-                    64,
-                    0.75,
-                    WAVE_FLOOR,
-                )
-                .into(),
+            .map(|(id, item)| match studio.peaks.get(&id.to_string()) {
+                Some(peaks) => {
+                    wave_path(peaks, 0.0, length_of(item) as f32, 64, 0.75, WAVE_FLOOR).into()
+                }
                 None => SharedString::new(),
             })
             .collect()
@@ -902,8 +937,8 @@ impl SpeechPane {
     pub fn sample_detail_rows(&self, studio: &Studio) -> Vec<SharedString> {
         self.samples(studio)
             .iter()
-            .map(|item| {
-                let whole = item.duration.unwrap_or(0.0).round() as i64;
+            .map(|(_, item)| {
+                let whole = length_of(item).round() as i64;
                 format!("{}:{:02}", whole / 60, whole % 60).into()
             })
             .collect()
@@ -912,10 +947,12 @@ impl SpeechPane {
     /// The sheet as Slint shows it.
     pub fn data(&self, studio: &Studio) -> SpeechSheetData {
         let sample = self.sample_media(studio);
-        let length = sample.and_then(|item| item.duration).unwrap_or(0.0);
+        let length = sample.map_or(0.0, length_of);
         let named = self.offered().len();
         SpeechSheetData {
-            open: self.open,
+            // The sheet, which is up only while the dock is not showing the
+            // tool as its pane.
+            open: self.open && !studio.dock.contains(PaneKind::Speech),
             text: self.text.as_str().into(),
             voice: self
                 .saved_voice
@@ -1073,7 +1110,7 @@ impl SpeechPane {
             self.message = t("speech.pickSampleVoice");
             return;
         };
-        let start = self.reference_offset(sample.duration.unwrap_or(0.0));
+        let start = self.reference_offset(length_of(&sample));
         let picture = self.save_picture.clone();
         let dir = voices::dir_in(&studio.host.dirs);
         self.saving = true;

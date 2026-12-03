@@ -7,9 +7,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use concat_doc::commands::Command;
+use concat_doc::model::{ColorRange, MediaId, MediaKind};
 use concat_host::scenes::{self, ScanError};
-use concat_project::Command;
-use concat_project::model::{ColorRange, MediaKind};
+
+use crate::doc_view;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::host::{self, Shell};
@@ -19,7 +21,7 @@ use crate::ui::{App, SceneBrowser, SceneRowData};
 
 struct Browser {
     epoch: u64,
-    media_id: String,
+    media_id: MediaId,
     media_path: String,
     file: PathBuf,
     duration: Option<f64>,
@@ -32,16 +34,13 @@ struct Browser {
 impl Browser {
     fn is_current(&self, studio: &Studio) -> bool {
         self.epoch == host::project_epoch()
-            && studio
-                .project()
-                .media_by_id(&self.media_id)
-                .is_some_and(|item| {
-                    item.kind == MediaKind::Video
-                        && !item.placeholder
-                        && item.path == self.media_path
-                        && item.color_range == self.color_range
-                        && item.duration == self.duration
-                })
+            && doc_view::media(studio.committed(), self.media_id).is_some_and(|item| {
+                item.kind == MediaKind::Video
+                    && !item.placeholder
+                    && item.path == self.media_path
+                    && item.range == self.color_range
+                    && item.length.map(doc_view::len_secs) == self.duration
+            })
     }
 }
 
@@ -76,7 +75,10 @@ pub(crate) fn open(studio: &mut Studio, media_id: &str) {
     let Some(session) = studio.session.as_ref() else {
         return;
     };
-    let Some(item) = studio.project().media_by_id(media_id) else {
+    let Some(id) = doc_view::parse(media_id) else {
+        return;
+    };
+    let Some(item) = doc_view::media(studio.committed(), id) else {
         return;
     };
     if item.kind != MediaKind::Video || item.placeholder {
@@ -84,18 +86,18 @@ pub(crate) fn open(studio: &mut Studio, media_id: &str) {
     }
     let name = item.name.clone();
     let file = Path::new(session.path()).join(&item.path);
-    let duration = item.duration;
-    let color_range = item.color_range;
+    let duration = item.length.map(doc_view::len_secs);
+    let color_range = item.range.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let token = Arc::clone(&cancelled);
     let rows = Rc::new(VecModel::default());
     let browser = Browser {
         epoch: host::project_epoch(),
-        media_id: item.id.clone(),
+        media_id: id,
         media_path: item.path.clone(),
         file: file.clone(),
         duration,
-        color_range,
+        color_range: color_range.clone(),
         ranges: Vec::new(),
         rows: Rc::clone(&rows),
         cancelled,
@@ -117,7 +119,7 @@ pub(crate) fn open(studio: &mut Studio, media_id: &str) {
             scenes::analyse(
                 &file,
                 duration,
-                color_range.map(concat_export::engine_range),
+                color_range.as_ref().and_then(concat_export::engine_range),
                 &scan_token,
             )
         },
@@ -219,7 +221,7 @@ fn preview(studio: &mut Studio, app: &App, row: i32) {
         }
         let [start, _] = *browser.ranges.get(index)?;
         let [_, end] = *browser.ranges.last()?;
-        Some((browser.media_id.clone(), start, end))
+        Some((browser.media_id.to_string(), start, end))
     });
     let Some((media_id, start, duration)) = cue else {
         return;
@@ -247,12 +249,12 @@ fn insert(studio: &mut Studio, app: &App) -> bool {
             .iter()
             .copied()
             .zip(browser.rows.iter())
-            .filter_map(|(range, row)| row.selected.then_some(range))
+            .filter_map(|(range, row)| row.selected.then_some(range.map(doc_view::tick)))
             .collect();
         (!ranges.is_empty()).then(|| Command::AddSourceRanges {
-            media_id: browser.media_id.clone(),
+            media: browser.media_id,
             ranges,
-            start: f64::from(studio.playhead),
+            start: doc_view::tick(f64::from(studio.playhead)),
         })
     });
     let Some(command) = command else { return false };

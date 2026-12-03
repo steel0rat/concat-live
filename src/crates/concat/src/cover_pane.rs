@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use concat_doc::model::SequenceId;
 use image::{ImageEncoder, RgbaImage};
 use slint::{ComponentHandle, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer};
 
@@ -20,7 +21,7 @@ use crate::ui::{App, CoverFrameUi};
 #[derive(Default)]
 struct State {
     epoch: u64,
-    timeline: String,
+    timeline: Option<SequenceId>,
     frame_id: u64,
     render_id: u64,
     source: Option<Arc<RgbaImage>>,
@@ -59,7 +60,7 @@ pub(crate) fn open(studio: &mut Studio, app: &App) {
     COVER.with_borrow_mut(|state| {
         *state = State {
             epoch: host::project_epoch(),
-            timeline: session.project().active_timeline_id.clone(),
+            timeline: session.showing(),
             frame_id: state.frame_id.wrapping_add(1),
             render_id: state.render_id.wrapping_add(1),
             ..State::default()
@@ -98,7 +99,7 @@ pub(crate) fn publish(studio: &Studio, app: &App) {
                 && studio
                     .session
                     .as_ref()
-                    .is_some_and(|session| session.project().active_timeline_id == state.timeline)
+                    .is_some_and(|session| session.showing() == state.timeline)
         })
     {
         close(app);
@@ -119,9 +120,8 @@ fn request_frame(studio: &mut Studio, app: &App) {
     let scale = 1.0_f64.min(1920.0 / f64::from(width.max(height).max(1)));
     let dimension = |value: u32| ((f64::from(value) * scale).round() as u32).max(1);
     let [width, height] = [dimension(width), dimension(height)];
-    let timeline = studio.timeline();
-    let fps = timeline.video.rate();
-    let last_frame = ((timeline.duration() * fps).ceil() - 1.0).max(0.0);
+    let fps = settings.rate.display_per_second();
+    let last_frame = ((f64::from(studio.duration()) * fps).ceil() - 1.0).max(0.0);
     let frame = (f64::from(studio.playhead) * fps)
         .round()
         .clamp(0.0, last_frame);
@@ -133,8 +133,13 @@ fn request_frame(studio: &mut Studio, app: &App) {
         time,
         moving: false,
         proxy: false,
-        color_space: timeline.video.color_space,
-        canvas: timeline.video.canvas,
+        color_space: concat_export::ColorSpace::of(&settings.color),
+        canvas: [
+            settings.canvas.r,
+            settings.canvas.g,
+            settings.canvas.b,
+            settings.canvas.a,
+        ],
         nearest: false,
     };
     let monitor = studio.host.monitor.clone();

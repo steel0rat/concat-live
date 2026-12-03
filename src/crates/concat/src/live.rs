@@ -12,8 +12,9 @@ use std::sync::{
 use std::time::Duration;
 
 use concat_api::{ApiError, Done, ErrorCode, LiveHandler, Reply, Request};
+use concat_doc::{Document, commands::Command, model::Model};
+use concat_host::session::{PendingSave, write_save};
 use concat_host::{Session, projects};
-use concat_project::Command;
 
 use crate::agent::{LiveEditScope, TurnAccess, turn_access};
 use crate::host::{self, Shell};
@@ -47,9 +48,7 @@ impl Window {
 
 /// A snapshot and its order are captured together before a worker writes it.
 pub(crate) struct SaveSnapshot {
-    pub path: String,
-    pub document: serde_json::Value,
-    pub ticket: projects::Ticket,
+    pub pending: PendingSave,
     pub revision: u64,
     pub epoch: u64,
 }
@@ -120,9 +119,7 @@ impl LiveHandler for Window {
                         .map_err(ApiError::failed)
                 })
             })?;
-            let result =
-                projects::save_ordered(&snapshot.path, &snapshot.document, snapshot.ticket)
-                    .map(|_| ());
+            let result = write_save(&snapshot.pending);
             let notice = result.clone();
             host::on_ui_in_project(snapshot.epoch, move |studio, _, _| {
                 studio.live_saved(snapshot.revision, notice);
@@ -149,6 +146,32 @@ impl LiveHandler for Window {
             } else {
                 dispatch(studio, request, scope)
             }
+        })
+    }
+
+    fn apply_doc_from(
+        &self,
+        path: &str,
+        command: Command,
+        based_on: Document<Model>,
+        client_id: Option<&str>,
+    ) -> Result<Reply, ApiError> {
+        let path = path.to_owned();
+        let client_id = client_id.map(str::to_owned);
+        on_window(self.generation, move |studio| {
+            let client = client_id.as_deref();
+            let access = registered_access(client)?;
+            require_writable(access.read_only || crate::agent::is_pause_review_client(client))?;
+            require_path(studio, &path)?;
+            if !Document::ptr_eq(&session(studio)?.document(), &based_on) {
+                return Err(ApiError::new(
+                    ErrorCode::Busy,
+                    "the project changed before the edit was ready",
+                ));
+            }
+            crate::agent::observe_edit(studio, client, |studio| {
+                apply(studio, command, access.scope.as_deref())
+            })
         })
     }
 
@@ -362,7 +385,25 @@ fn can_switch(studio: &Studio, path: Option<&str>) -> Result<(), ApiError> {
 }
 
 fn view(studio: &Studio) -> Result<Reply, ApiError> {
-    Ok(Reply::View(Box::new(session(studio)?.view())))
+    Ok(Reply::View(Box::new(concat_api::view_of(
+        session(studio)?,
+        None,
+    ))))
+}
+
+fn apply(
+    studio: &mut Studio,
+    command: Command,
+    scope: Option<&LiveEditScope>,
+) -> Result<Reply, ApiError> {
+    let result = if let Some(scope) = scope {
+        scope.apply(studio, command)
+    } else {
+        studio.try_apply(command)
+    };
+    result
+        .map(|view| Reply::View(Box::new(view)))
+        .map_err(|error| ApiError::new(ErrorCode::Refused, error))
 }
 
 fn dispatch(
@@ -378,6 +419,7 @@ fn dispatch(
         } => {
             can_switch(studio, None)?;
             let video = video.unwrap_or_default();
+            let frame = video.doc().map_err(ApiError::invalid)?;
             let info = projects::create(
                 &location,
                 &name,
@@ -385,10 +427,15 @@ fn dispatch(
                 video.height,
                 video.rate_num,
                 video.rate_den,
-                video.canvas,
+                video.canvas_rgba().map_err(ApiError::invalid)?,
             )
             .map_err(ApiError::failed)?;
             studio.open_project(info).map_err(ApiError::failed)?;
+            if frame.color != concat_doc::model::ColorSpace::Sdr
+                && let Some(sequence) = session(studio)?.showing()
+            {
+                return apply(studio, Command::SetTimelineVideo { sequence, frame }, scope);
+            }
             view(studio)
         }
         Request::ProjectOpen { path } => {
@@ -403,7 +450,9 @@ fn dispatch(
         }
         Request::ProjectDocument { path } => {
             require_path(studio, &path)?;
-            Ok(Reply::Document(session(studio)?.document()))
+            Ok(Reply::Document(
+                concat_api::view_of(session(studio)?, None).project,
+            ))
         }
         Request::ProjectClose { path, save } => {
             require_path(studio, &path)?;
@@ -414,24 +463,17 @@ fn dispatch(
         }
         Request::ProjectSetVideo { path, video } => {
             require_path(studio, &path)?;
-            let command = Command::SetTimelineVideo {
-                timeline_id: session(studio)?.project().active_timeline_id.clone(),
-                video,
-            };
-            studio
-                .try_apply(command)
-                .map(|view| Reply::View(Box::new(view)))
-                .map_err(|error| ApiError::new(ErrorCode::Refused, error))
+            let sequence = session(studio)?
+                .showing()
+                .ok_or_else(|| ApiError::new(ErrorCode::Refused, "There is no timeline open"))?;
+            let frame = video.doc().map_err(ApiError::invalid)?;
+            apply(studio, Command::SetTimelineVideo { sequence, frame }, scope)
         }
         Request::EditApply { path, command } => {
             require_path(studio, &path)?;
-            let view = if let Some(scope) = scope {
-                scope.apply(studio, *command)
-            } else {
-                studio.try_apply(*command)
-            };
-            view.map(|view| Reply::View(Box::new(view)))
-                .map_err(|error| ApiError::new(ErrorCode::Refused, error))
+            let command = concat_api::wire::to_doc(studio.committed(), &command)
+                .map_err(ApiError::invalid)?;
+            apply(studio, command, scope)
         }
         Request::EditUndo { path } => {
             require_path(studio, &path)?;

@@ -25,8 +25,15 @@ export struct AgentMessageData {
     streaming: bool,
     failed: bool,
     context: string,
+    photos: [image],
     edit-links: [string],
     has-checkpoint: bool,
+}
+
+export struct AgentAttachmentData {
+    name: string,
+    preview: image,
+    has-preview: bool,
 }
 
 export struct AgentApprovalData {
@@ -136,8 +143,12 @@ export global Agent {
     callback dictation-stop();
     callback dictation-cancel();
     callback choose-workspace();
-    in property <[string]> attachments;
+    in property <[AgentAttachmentData]> attachments;
+    in property <bool> has-photo;
+    in property <bool> photo-paste-available;
+    out property <bool> sendable-draft: root.draft != "" || root.has-photo;
     callback choose-files();
+    callback paste-photo() -> bool;
     callback remove-file(index: int);
     pure callback can-drop-payload(data: data-transfer) -> bool;
     callback drop-payload(data: data-transfer, x: length, y: length) -> bool;
@@ -1560,7 +1571,7 @@ component ChatSendActions inherits HorizontalLayout {
         label: I18n.t("chatUi.send");
         tip: I18n.t("chatUi.sendTip");
         primary: true;
-        enabled: Agent.enabled && !Agent.maintenance && !Agent.busy && Agent.dictation-phase == 0 && Agent.draft != "";
+        enabled: Agent.enabled && !Agent.maintenance && !Agent.busy && Agent.dictation-phase == 0 && Agent.sendable-draft;
         clicked => { Agent.submitted(); }
     }
 }
@@ -1573,7 +1584,7 @@ component ChatConversation inherits Rectangle {
     clip: true;
     property <int> voice-phase: Agent.dictation-phase;
     property <bool> had-dictation;
-    property <bool> show-queue-action: Agent.enabled && Agent.dictation-phase == 0 && Agent.draft != "";
+    property <bool> show-queue-action: Agent.enabled && Agent.dictation-phase == 0 && Agent.sendable-draft;
     property <length> composer-left: composer-frame.absolute-position.x;
     property <length> composer-top: composer-frame.absolute-position.y;
     property <length> composer-width: composer-frame.width;
@@ -1686,9 +1697,17 @@ component ChatConversation inherits Rectangle {
                             font-size: Theme.fs-sm;
                             font-weight: Theme.weight-title;
                         }
-                        AgentWords {
+                        if message.text != "": AgentWords {
                             text: message.text;
                             color: message.failed ? Theme.danger : Theme.fg;
+                        }
+                        for photo in message.photos: Image {
+                            source: photo;
+                            min-width: 0px;
+                            height: 110px;
+                            image-fit: contain;
+                            accessible-role: image;
+                            accessible-label: I18n.t("chatUi.photo");
                         }
                         if message.context != "": Text {
                             text: message.context;
@@ -1963,19 +1982,30 @@ component ChatConversation inherits Rectangle {
             if Agent.attachments.length > 0 && Agent.dictation-phase == 0: attached := Flickable {
                 min-width: 0px;
                 min-height: 0px;
-                max-height: 66px;
-                preferred-height: Math.min(66px, files.preferred-height);
+                max-height: 76px;
+                preferred-height: Math.min(self.max-height, files.preferred-height);
                 vertical-stretch: 0;
                 interactive: false;
                 content-width: self.width;
                 content-height: Math.max(self.height, files.preferred-height);
+                changed content-height => {
+                    self.content-y = Math.min(0px, self.height - self.content-height);
+                }
                 files := VerticalLayout {
                     width: attached.width - 8px;
                     spacing: 3px;
                     for file[index] in Agent.attachments: HorizontalLayout {
                         spacing: 5px;
+                        if file.has-preview: Image {
+                            source: file.preview;
+                            width: 40px;
+                            height: 36px;
+                            image-fit: contain;
+                            accessible-role: image;
+                            accessible-label: file.name;
+                        }
                         Text {
-                            text: file;
+                            text: file.name;
                             font-size: Theme.fs;
                             color: Theme.fg;
                             min-width: 0px;
@@ -1985,7 +2015,8 @@ component ChatConversation inherits Rectangle {
                         }
                         IconButton {
                             glyph: Glyph.close;
-                            label: I18n.t1("chatUi.removeAttachment", file);
+                            label: I18n.t1("chatUi.removeAttachment", file.name);
+                            enabled: !Agent.maintenance;
                             clicked => { Agent.remove-file(index); }
                         }
                     }
@@ -2046,8 +2077,13 @@ component ChatConversation inherits Rectangle {
                             }
                         }
                         key-pressed(event) => {
+                            if (Agent.photo-paste-available && event.text == "v" && event.modifiers.control
+                                && !event.modifiers.meta && !event.modifiers.alt && !event.modifiers.shift && !self.read-only
+                                && Agent.paste-photo()) {
+                                return accept;
+                            }
                             if (event.text == Key.Return && (event.modifiers.control || event.modifiers.meta)) {
-                                if (Agent.enabled && !Agent.maintenance && !Agent.busy && Agent.dictation-phase == 0 && Agent.draft != "") {
+                                if (Agent.enabled && !Agent.maintenance && !Agent.busy && Agent.dictation-phase == 0 && Agent.sendable-draft) {
                                     Agent.submitted();
                                 }
                                 return accept;
@@ -2071,7 +2107,10 @@ component ChatConversation inherits Rectangle {
                         has-text: input.text != "";
                         editable: !input.read-only;
                         copy-text => { input.copy(); }
-                        paste-text => { input.focus(); input.paste(); }
+                        paste-text => {
+                            input.focus();
+                            if (!Agent.paste-photo()) { input.paste(); }
+                        }
                         select-text => { input.focus(); input.select-all(); }
                     }
                     if Agent.draft == "" && !input.has-focus: Text {
@@ -2129,6 +2168,7 @@ component ChatConversation inherits Rectangle {
                 if Agent.dictation-phase == 0: IconButton {
                     glyph: Glyph.plus;
                     label: I18n.t("chatUi.attach");
+                    tip: Agent.photo-paste-available ? I18n.t("chatUi.attachPasteTip") : self.label;
                     enabled: Agent.enabled && !Agent.maintenance && !Agent.chat-opening;
                     clicked => { Agent.choose-files(); }
                 }

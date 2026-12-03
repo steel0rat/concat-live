@@ -8,8 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use concat_core::time::FrameRate;
+use concat_doc::Tick;
+use concat_doc::model::{Model, SequenceId};
 use concat_media::audio::{self, AudioClip};
-use concat_project::Project;
 
 use super::export_folder::OutputSet;
 use super::{ClipKind, ExportClip, audio_pieces, flatten, resolve_transitions};
@@ -63,7 +64,8 @@ const MAX_WAVE_BYTES: f64 = u32::MAX as f64 - 1024.0;
 /// and has the same length, with clip treatments and transitions applied
 /// before the treatment of the master mix.
 pub fn export(
-    project: &Project,
+    model: &Model,
+    sequence: SequenceId,
     project_dir: &Path,
     roles: &BTreeMap<String, StemRole>,
     directory: &Path,
@@ -78,10 +80,23 @@ pub fn export(
     if !directory.is_dir() || !single_name {
         return Err(StemError::Destination);
     }
-    let timeline = project.active();
-    let frame_rate = FrameRate::checked(timeline.video.rate_num, timeline.video.rate_den)
+    let timeline = model.sequences.get(sequence).ok_or(StemError::Timing)?;
+    let rate = timeline.frame.rate;
+    let frame_rate = FrameRate::checked(i64::from(rate.num()), i64::from(rate.den()))
         .ok_or(StemError::Timing)?;
-    let seconds = timeline.duration();
+    let lanes = model
+        .lanes
+        .index()
+        .of(sequence)
+        .map(|(lane, _)| lane)
+        .collect::<Vec<_>>();
+    let seconds = lanes
+        .iter()
+        .flat_map(|lane| model.items.index().on_lane(*lane))
+        .filter_map(|(id, _, _)| model.items.get(id)?.end())
+        .max()
+        .unwrap_or(Tick::ZERO)
+        .display_seconds();
     if !seconds.is_finite()
         || seconds <= 0.0
         || seconds * f64::from(audio::MIX_RATE) * 4.0 > MAX_WAVE_BYTES
@@ -89,17 +104,16 @@ pub fn export(
         return Err(StemError::Timing);
     }
 
-    let mut flattened = flatten::flatten_timeline_in(project, None, Some(project_dir));
+    let mut flattened = flatten::clips(model, sequence, Some(project_dir));
     for clip in &mut flattened {
         if !clip.path.is_empty() && Path::new(&clip.path).is_relative() {
             clip.path = project_dir.join(&clip.path).to_string_lossy().into_owned();
         }
     }
     resolve_transitions(&mut flattened, frame_rate);
-    let assigned = timeline
-        .tracks
+    let assigned = lanes
         .iter()
-        .map(|track| roles.get(&track.id).copied())
+        .map(|lane| roles.get(&lane.to_string()).copied())
         .collect::<Vec<_>>();
     let mut groups: BTreeMap<StemRole, Vec<AudioClip>> = BTreeMap::new();
     for clip in flattened.iter().filter(|clip| is_audible(clip)) {

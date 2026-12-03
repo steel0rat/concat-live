@@ -5,14 +5,17 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use concat_doc::Tick;
+use concat_doc::commands::{
+    Command,
+    blocks::{self, Block, Link},
+};
+use concat_doc::model::{ItemId, SequenceId};
 use concat_effects::Catalogue;
 use concat_host::blocks as files;
-use concat_project::{
-    Command,
-    commands::blocks::{self, Block, Link},
-};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
+use crate::doc_view;
 use crate::host::{self, Shell};
 use crate::i18n::{t, tf};
 use crate::studio::Studio;
@@ -25,8 +28,8 @@ struct Library {
 
 struct PendingSelection {
     revision: u64,
-    timeline: String,
-    selected: Vec<String>,
+    timeline: SequenceId,
+    selected: Vec<ItemId>,
     requirements: Vec<blocks::RequiredClip>,
 }
 
@@ -117,8 +120,19 @@ fn save(studio: &mut Studio, app: &App, include_dependencies: bool) {
     let Some(session) = studio.session.as_ref() else {
         return;
     };
-    let mut selected = studio.selection.clone();
-    let timeline = studio.timeline().id.clone();
+    let document = session.document();
+    let Some(timeline) = doc_view::showing(&document) else {
+        return;
+    };
+    let Some(mut selected) = studio
+        .selection
+        .iter()
+        .map(|id| doc_view::parse(id))
+        .collect::<Option<Vec<_>>>()
+    else {
+        global.set_error(t("blocks.missingClip").into());
+        return;
+    };
     let revision = studio.edit_revision();
     let pending = LIBRARY.with(|slot| {
         slot.borrow_mut()
@@ -143,7 +157,7 @@ fn save(studio: &mut Studio, app: &App, include_dependencies: bool) {
         );
     }
 
-    let block = match Block::capture(studio.project(), &selected) {
+    let block = match Block::capture(&document, &selected) {
         Ok(block) => block,
         Err(blocks::Error::RequiredClips(requirements)) => {
             let rows: Vec<SharedString> = requirements
@@ -212,18 +226,24 @@ fn insert(studio: &mut Studio, app: &App, id: String) {
     };
     let destination = PathBuf::from(session.path());
     let config = studio.host.dirs.config.clone();
-    let project = studio.project().clone();
-    let timeline = studio.timeline().id.clone();
-    let original_count = studio.timeline().clips.len();
+    let project = session.document();
+    let Some(timeline) = doc_view::showing(&project) else {
+        return;
+    };
     let revision = studio.edit_revision();
-    let start = f64::from(studio.playhead);
+    let Some(start) = Tick::from_display_seconds(f64::from(studio.playhead)) else {
+        global.set_error(t("blocks.invalidTime").into());
+        return;
+    };
     begin(app, t("blocks.inserting"));
     host::spawn_long_in_project(
         move || files::prepare(&config, &id, &destination, &project, Catalogue::builtin()),
         move |studio, app, models, result| {
             finish(app);
             let global = app.global::<MontageBlocks>();
-            if studio.edit_revision() != revision || studio.timeline().id != timeline {
+            if studio.edit_revision() != revision
+                || doc_view::showing(studio.doc()) != Some(timeline)
+            {
                 global.set_error(t("blocks.projectChanged").into());
                 return;
             }
@@ -234,10 +254,7 @@ fn insert(studio: &mut Studio, app: &App, id: String) {
                     return;
                 }
             };
-            if start < 0.0
-                || start + prepared.block().project().active().duration()
-                    > concat_project::model::ranges::MAX_TIME
-            {
+            if !prepared.block().fits_at(start) {
                 global.set_error(t("blocks.invalidTime").into());
                 return;
             }
@@ -246,16 +263,8 @@ fn insert(studio: &mut Studio, app: &App, id: String) {
                 start,
             };
             match studio.try_apply(command) {
-                Ok(view) => {
+                Ok(_) => {
                     prepared.keep();
-                    studio.selection = view
-                        .project
-                        .active()
-                        .clips
-                        .iter()
-                        .skip(original_count)
-                        .map(|clip| clip.id.clone())
-                        .collect();
                     global.set_info(t("blocks.inserted").into());
                     studio.publish(app, models);
                 }

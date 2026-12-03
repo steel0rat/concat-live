@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Jareer Abdullah and Concat contributors
 
-//! The editor window as a program: what a desktop or an iPhone launches.
+//! The editor window as a program: what a desktop launches.
 //! Everything is in the library; see `lib.rs`.
 
 // Hide the console window on Windows in release builds.
@@ -36,6 +36,31 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = writeln!(std::io::stdout(), "{text}");
         return Ok(());
     }
+    // The window's own helper: it opens the system's encoders so the
+    // window does not have to, and a driver that crashes under one takes
+    // this process down instead. No log, so a helper that dies leaves no
+    // crash for the next launch to find, and nothing on standard output
+    // but its answers.
+    // Risky work in a process of its own: its log to standard error, which
+    // the window copies into its own, and its answers on standard output.
+    if let Ok(Launch::Worker(job)) = &launch {
+        let _ = concat_host::logs::open_console(None);
+        let table = [
+            concat_worker::entry::<concat_host::export_apart::Export>(),
+            concat_worker::entry::<concat_speech::apart::Transcribe>(),
+        ];
+        std::process::exit(concat_worker::serve(&table, job));
+    }
+    // This program serves export workers (the table above), so the
+    // exports its API starts - an agent's, a script's - run in one too, as
+    // the Export sheet's do (#762).
+    if let Ok(program) = std::env::current_exe() {
+        concat_host::export_apart::serve_from(program);
+    }
+    if launch == Ok(Launch::ProbeEncoders) {
+        concat_media::encode::apart::answer();
+        return Ok(());
+    }
     // Before the log and the window too: what this proves is that whisper's
     // CPU kernels load on this CPU, and nothing else should be in the way.
     if launch == Ok(Launch::WhisperCpu) {
@@ -57,6 +82,15 @@ fn main() -> Result<(), slint::PlatformError> {
             })
             .unwrap_or_default();
         let _ = concat_host::logs::open_console(None);
+        // The imported effects and looks, as the window has them: an
+        // agent's export of an edit that uses one drew it without.
+        // Without the window's shader trial, which needs its device; a
+        // package that hangs here hangs this server, not an editor.
+        if let Ok(dirs) = concat_host::AppDirs::locate() {
+            for error in concat_effects::Catalogue::install(&dirs.effects()) {
+                log::warn!("effects: an imported package was not loaded: {error}");
+            }
+        }
         return concat_mcp::run(mode).map_err(|error| {
             log::error!("api: the MCP server for an agent stopped: {error}; Concat exits");
             slint::PlatformError::Other(error)
@@ -102,6 +136,11 @@ fn main() -> Result<(), slint::PlatformError> {
             log::error!("smoke: could not start: {error}");
         }),
         // Answered above, before the log was opened.
-        Launch::Version | Launch::Schema | Launch::WhisperCpu | Launch::Mcp(_) => Ok(()),
+        Launch::Version
+        | Launch::Schema
+        | Launch::WhisperCpu
+        | Launch::Mcp(_)
+        | Launch::ProbeEncoders
+        | Launch::Worker(_) => Ok(()),
     }
 }

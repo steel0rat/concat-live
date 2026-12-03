@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use concat_core::frame::Frame;
 use concat_media::{ColorRange, DecodeOptions, Decoder, FrameSource};
-use concat_project::model::ranges::MIN_CLIP_DURATION;
+const MIN_CLIP_DURATION: f64 =
+    concat_doc::commands::MIN_LEN.get() as f64 / concat_doc::TICKS_PER_SECOND as f64;
 
 /// A range between two detected cuts in a video.
 pub struct Scene {

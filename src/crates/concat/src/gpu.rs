@@ -9,10 +9,6 @@
 //! Created before the backend is selected, because Slint takes the device at
 //! selection time; `None` when the machine offers no adapter, and then the
 //! window renders the way it did without one.
-//!
-//! On Android the backend owns its device and none is shared, so the type
-//! is carried and never opened there; see platform.rs.
-#![cfg_attr(target_os = "android", allow(dead_code))]
 
 use std::sync::OnceLock;
 
@@ -41,6 +37,10 @@ pub struct Gpu {
     /// Set when the device is lost, for the monitor's compositor to stop
     /// drawing on it (see `WgpuCompositor::watching`).
     pub lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// How many errors no scope caught the device has reported, for the
+    /// monitor's compositor to know a frame drawn under one is wrong (see
+    /// `WgpuCompositor::counting`).
+    pub uncaught: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Gpu {
@@ -147,6 +147,19 @@ impl Gpu {
         // gate that refused with room to spare (#746, #802).
         concat_render::memory::Memory::of_adapter(&adapter)
             .say(log::Level::Info, "as the window's device opened");
+        // The video decoders hold pictures on this card too, and only the
+        // adapter can say how full it is: they read it through this as
+        // each opens, and those that would not fit decode on the CPU
+        // (#873). A card with no memory of its own reads nothing.
+        let reading = adapter.clone();
+        concat_media::hardware::set_card_room(move || {
+            let memory = concat_render::memory::Memory::of_adapter(&reading);
+            let card = memory.card()?;
+            Some(concat_media::hardware::CardRoom {
+                budget: card.budget?,
+                usage: card.usage?,
+            })
+        });
         // Said in the log when it dies, with wgpu's reason: the one line a
         // report of "the GPU device was lost" needs, which until now there
         // was none of. https://github.com/jub0t/Concat/issues/223
@@ -175,9 +188,14 @@ impl Gpu {
         // An error no scope caught goes to the log too. wgpu's default
         // handler panics, and on this device that is the window's thread:
         // a texture past the limit, asked for by anything that draws on it,
-        // took the app down where a bad frame would do.
+        // took the app down where a bad frame would do. Counted for the
+        // compositors drawing on it as well, so a frame drawn under one is
+        // known to be wrong (see `WgpuCompositor::counting`).
         let on = adapter.clone();
+        let uncaught = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = std::sync::Arc::clone(&uncaught);
         device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             log::error!(
                 "gpu: something drawing on the window's device was refused: {error}; that drawing is skipped"
             );
@@ -193,6 +211,7 @@ impl Gpu {
             device,
             queue,
             lost,
+            uncaught,
         })
     }
 

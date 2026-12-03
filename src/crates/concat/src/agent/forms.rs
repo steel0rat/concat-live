@@ -47,7 +47,8 @@ impl ParameterForm {
     fn matches(&self, studio: &Studio) -> bool {
         self.epoch == host::project_epoch()
             && self.revision == studio.edit_revision()
-            && self.timeline_id == studio.timeline().id
+            && crate::doc_view::showing(studio.committed())
+                .is_some_and(|id| id.to_string() == self.timeline_id)
             && matches!(studio.gesture, Gesture::None)
             && studio.confirm.is_none()
     }
@@ -314,7 +315,9 @@ impl AgentPane {
             {
                 target = Some((
                     timeline,
-                    studio.timeline().id.clone(),
+                    crate::doc_view::showing(studio.committed())
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
                     studio.edit_revision(),
                 ));
             }

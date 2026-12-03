@@ -5,10 +5,11 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use concat_doc::model::SequenceId;
 use concat_export::stems::{self, StemError, StemRole};
-use concat_project::model::ClipKind;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use crate::doc_view;
 use crate::host::{self, Shell};
 use crate::i18n::{t, tf};
 use crate::studio::Studio;
@@ -17,7 +18,7 @@ use crate::ui::{App, StemExport, StemTrackData};
 #[derive(Default)]
 struct Draft {
     epoch: u64,
-    timeline: String,
+    timeline: Option<SequenceId>,
     roles: BTreeMap<String, StemRole>,
     choosing: bool,
 }
@@ -31,7 +32,11 @@ pub(crate) fn bind(app: &App) {
     ui.on_open_library(|| {
         Shell::with(|shell, app| {
             let studio = shell.studio.borrow();
-            if let Some(session) = studio.session.as_ref() {
+            if let Some(sequence) = studio
+                .session
+                .as_ref()
+                .and_then(|session| session.showing())
+            {
                 let ui = app.global::<StemExport>();
                 if ui.get_busy() || ui.get_open() {
                     return;
@@ -39,7 +44,7 @@ pub(crate) fn bind(app: &App) {
                 DRAFT.with_borrow_mut(|draft| {
                     *draft = Draft {
                         epoch: host::project_epoch(),
-                        timeline: session.project().active_timeline_id.clone(),
+                        timeline: Some(sequence),
                         ..Draft::default()
                     };
                 });
@@ -96,46 +101,41 @@ pub(crate) fn publish(studio: &Studio, app: &App) {
     if !ui.get_open() {
         return;
     }
-    let snapshot = DRAFT.with_borrow(|draft| (draft.epoch, draft.timeline.clone()));
-    let Some(session) = studio.session.as_ref().filter(|session| {
-        snapshot.0 == host::project_epoch() && snapshot.1 == session.project().active_timeline_id
+    let (epoch, timeline) = DRAFT.with_borrow(|draft| (draft.epoch, draft.timeline));
+    let Some((session, sequence)) = studio.session.as_ref().and_then(|session| {
+        let sequence = session.showing()?;
+        (epoch == host::project_epoch() && Some(sequence) == timeline)
+            .then_some((session, sequence))
     }) else {
         ui.set_open(false);
         ui.set_busy(false);
         return;
     };
-    let project = session.project();
-    let timeline = project.active();
-    let valid = |clip: &&std::sync::Arc<concat_project::model::Clip>| {
-        matches!(clip.kind, ClipKind::Audio | ClipKind::Video)
-            && clip.muted != Some(true)
-            && project
-                .media_by_id(&clip.media_id)
-                .is_some_and(|media| media.has_audio)
-    };
+    let project = session.document();
+    let lanes = doc_view::lanes_of(&project, sequence);
     let mut can_export = false;
     let mut rows = Vec::new();
     let roles = DRAFT.with_borrow(|draft| draft.roles.clone());
-    for (index, track) in timeline.tracks.iter().rev().enumerate() {
-        if track.muted {
+    for (index, lane_id) in lanes.into_iter().rev().enumerate() {
+        if doc_view::lane(&project, lane_id).is_none_or(|lane| lane.muted) {
             continue;
         }
-        let Some(first) = timeline
-            .clips
-            .iter()
-            .filter(valid)
-            .find(|clip| clip.track_id == track.id)
-        else {
+        let Some((_, first)) = doc_view::on_lane(&project, lane_id).find(|(_, item)| {
+            !item.sound.muted
+                && doc_view::kind(&project, item).is_audible()
+                && doc_view::has_sound(&project, item)
+        }) else {
             continue;
         };
-        let role = roles.get(&track.id).map_or(0, |role| match role {
+        let id = lane_id.to_string();
+        let role = roles.get(&id).map_or(0, |role| match role {
             StemRole::Voice => 1,
             StemRole::Music => 2,
             StemRole::Effects => 3,
         });
         can_export |= role != 0;
         rows.push(StemTrackData {
-            id: track.id.as_str().into(),
+            id: id.into(),
             label: tf("stems.lane", &[&(index + 1), &first.name]).into(),
             role,
         });
@@ -156,14 +156,13 @@ fn choose() {
         if ui.get_busy() || !ui.get_can_export() {
             return;
         }
-        let (epoch, timeline_id) = DRAFT.with_borrow_mut(|draft| {
-            if draft.choosing {
-                return (None, String::new());
-            }
+        let Some((epoch, sequence)) = DRAFT.with_borrow_mut(|draft| {
+            let sequence = draft.timeline.filter(|_| !draft.choosing)?;
             draft.choosing = true;
-            (Some(draft.epoch), draft.timeline.clone())
-        });
-        let Some(epoch) = epoch else { return };
+            Some((draft.epoch, sequence))
+        }) else {
+            return;
+        };
         let folder = session.path().to_owned();
         let title = t("stems.exportFolder");
         host::after_dialog(
@@ -171,18 +170,20 @@ fn choose() {
             move |studio, app, _, picked| {
                 DRAFT.with_borrow_mut(|draft| draft.choosing = false);
                 if let Some(folder) = picked {
-                    start(studio, app, epoch, &timeline_id, folder);
+                    start(studio, app, epoch, sequence, folder);
                 }
             },
         );
     });
 }
 
-fn start(studio: &mut Studio, app: &App, epoch: u64, timeline_id: &str, directory: PathBuf) {
+fn start(studio: &mut Studio, app: &App, epoch: u64, sequence: SequenceId, directory: PathBuf) {
     let ui = app.global::<StemExport>();
-    let Some(session) = studio.session.as_ref().filter(|session| {
-        epoch == host::project_epoch() && timeline_id == session.project().active_timeline_id
-    }) else {
+    let Some(session) = studio
+        .session
+        .as_ref()
+        .filter(|session| epoch == host::project_epoch() && session.showing() == Some(sequence))
+    else {
         return;
     };
     let job = match studio.host.exporter.begin() {
@@ -192,7 +193,7 @@ fn start(studio: &mut Studio, app: &App, epoch: u64, timeline_id: &str, director
             return;
         }
     };
-    let project = session.project().clone();
+    let project = session.document();
     let project_folder = PathBuf::from(session.path());
     let roles = DRAFT.with_borrow(|draft| draft.roles.clone());
     let name = concat_host::projects::folder_name(&studio.project_name) + "-audio";
@@ -204,6 +205,7 @@ fn start(studio: &mut Studio, app: &App, epoch: u64, timeline_id: &str, director
         move || {
             stems::export(
                 &project,
+                sequence,
                 &project_folder,
                 &roles,
                 &directory,

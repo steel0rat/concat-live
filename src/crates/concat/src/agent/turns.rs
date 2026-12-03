@@ -7,18 +7,20 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use concat_doc::model::{Item, ItemId, Model, SequenceId};
+use concat_doc::{Document, Origin, TableChanges};
 use concat_host::projects::{self, ProjectInfo};
-use concat_project::model::{Clip, Timeline};
-use concat_project::{DocumentSettings, Project};
+use concat_host::session::{PendingSave, ProjectSettings, write_save};
 use serde_json::{Value, json};
 
+use crate::doc_view;
 use crate::format::frames_timecode;
 use crate::host::project_epoch;
 use crate::studio::Studio;
 
 pub(super) struct MarkedRange {
     epoch: u64,
-    timeline: String,
+    timeline: SequenceId,
     start: f32,
     end: Option<f32>,
 }
@@ -28,7 +30,7 @@ impl MarkedRange {
         let session = studio.session.as_ref()?;
         Some(Self {
             epoch: project_epoch(),
-            timeline: session.project().active_timeline_id.clone(),
+            timeline: session.showing()?,
             start: studio.playhead,
             end: None,
         })
@@ -39,7 +41,8 @@ impl MarkedRange {
             && studio
                 .session
                 .as_ref()
-                .is_some_and(|session| self.timeline == session.project().active_timeline_id)
+                .and_then(|session| session.showing())
+                == Some(self.timeline)
     }
 
     pub(super) fn bounds(&self, studio: &Studio) -> Option<[f64; 2]> {
@@ -70,18 +73,23 @@ pub(super) struct TimelineInput {
 
 impl TimelineInput {
     pub(super) fn capture(studio: &Studio, marked: Option<&MarkedRange>) -> Option<Self> {
-        let timeline = studio.session.as_ref()?.project().active();
+        let session = studio.session.as_ref()?;
+        let timeline_id = session.showing()?;
+        let document = session.document();
+        let timeline = document.sequences.get(timeline_id)?;
         let clips: Vec<_> = studio
             .selection
             .iter()
-            .filter_map(|id| timeline.clip(id))
-            .map(|clip| {
-                (
-                    clip.id.clone(),
-                    clip.name.clone(),
-                    clip.start,
-                    clip.start + clip.duration,
-                )
+            .filter_map(|id| {
+                let clip = doc_view::item_by(&document, id)?;
+                (doc_view::sequence_of(&document, clip) == Some(timeline_id)).then(|| {
+                    (
+                        id.clone(),
+                        clip.name.clone(),
+                        doc_view::start_s(clip),
+                        doc_view::end_s(clip),
+                    )
+                })
             })
             .collect();
         let selected_span = clips.iter().fold(None::<(f64, f64)>, |span, clip| {
@@ -100,10 +108,10 @@ impl TimelineInput {
             })
             .or(selected_span);
         Some(Self {
-            timeline: timeline.id.clone(),
+            timeline: timeline_id.to_string(),
             name: timeline.name.clone(),
             playhead: studio.playhead,
-            rate: timeline.video.rate() as f32,
+            rate: timeline.frame.rate.display_per_second() as f32,
             clips,
             range,
             waiting_for_end: marked
@@ -171,8 +179,8 @@ fn time_span(start: f64, end: f64, rate: f32) -> String {
 #[derive(Clone)]
 pub(crate) struct Checkpoint {
     pub(super) folder: PathBuf,
-    pub(super) project: Project,
-    pub(super) settings: DocumentSettings,
+    pub(super) project: Document<Model>,
+    pub(super) settings: ProjectSettings,
     epoch: u64,
     revision: u64,
 }
@@ -182,18 +190,46 @@ impl Checkpoint {
         let session = studio.session.as_ref()?;
         Some(Self {
             folder: PathBuf::from(session.path()),
-            project: session.project().clone(),
-            settings: session.settings(),
+            project: session.document(),
+            settings: ProjectSettings {
+                name: session.name().to_owned(),
+                frame: session.frame(),
+            },
             epoch: project_epoch(),
             revision: studio.edit_revision(),
         })
     }
 
-    pub(super) fn save_copy(mut self) -> Result<ProjectInfo, String> {
+    pub(super) fn save_copy(self) -> Result<ProjectInfo, String> {
         let parent = self
             .folder
             .parent()
             .ok_or("The project has no parent folder.")?;
+
+        // Source files stay in the original project when its sibling
+        // copy is saved.
+        let resolve = |path: &str| {
+            (!path.is_empty() && Path::new(path).is_relative())
+                .then(|| self.folder.join(path).to_string_lossy().into_owned())
+        };
+        let mut copy = self.project.begin("Copy chat checkpoint", Origin(0));
+        for (id, media) in self.project.media.iter() {
+            if let Some(path) = resolve(&media.path) {
+                copy.tables_mut()
+                    .media
+                    .update(id, |media| media.path = path)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        for font in &mut copy.tables_mut().fonts {
+            if let Some(path) = resolve(&font.path) {
+                font.path = path;
+            }
+        }
+        let document = copy
+            .commit()
+            .map_err(|error| error.to_string())?
+            .into_document();
         let stem: String = self.settings.name.chars().take(50).collect();
         let base = format!("{stem} - before Codex");
         let (folder, name) = (1..=100)
@@ -212,23 +248,18 @@ impl Checkpoint {
             })
             .ok_or("No free name for the project copy.")??;
 
-        // Media already imported into the original project stays there.
-        // Point relative paths at that folder so a sibling copy can read it.
-        for path in self
-            .project
-            .media
-            .iter_mut()
-            .map(|media| &mut media.path)
-            .chain(self.project.fonts.iter_mut().map(|font| &mut font.path))
-        {
-            if !path.is_empty() && Path::new(path).is_relative() {
-                *path = self.folder.join(&*path).to_string_lossy().into_owned();
-            }
-        }
-        self.settings.name = name;
-        let folder = folder.to_str().ok_or("The copy path is not valid UTF-8.")?;
-        let document = concat_project::to_document(&self.settings, &self.project);
-        projects::save(folder, &document)?;
+        let pending = PendingSave {
+            folder,
+            name,
+            frame: self.settings.frame,
+            document,
+            ticket: projects::ticket(),
+        };
+        let folder = pending
+            .folder
+            .to_str()
+            .ok_or("The copy path is not valid UTF-8.")?;
+        write_save(&pending)?;
         projects::open(folder)
     }
 }
@@ -242,19 +273,22 @@ pub(super) struct EditLink {
 }
 
 impl EditLink {
-    fn for_clip(timeline: &Timeline, clip: &Clip, deleted: bool) -> Self {
+    fn for_clip(doc: &Model, id: ItemId, clip: &Item, deleted: bool) -> Option<Self> {
+        let sequence = doc_view::sequence_of(doc, clip)?;
+        let timeline = doc.sequences.get(sequence)?;
+        let start = doc_view::start_s(clip);
         let times = time_span(
-            clip.start,
-            clip.start + clip.duration,
-            timeline.video.rate() as f32,
+            start,
+            doc_view::end_s(clip),
+            timeline.frame.rate.display_per_second() as f32,
         );
         let suffix = if deleted { " (removed)" } else { "" };
-        Self {
-            timeline: timeline.id.clone(),
-            clip: clip.id.clone(),
-            at: clip.start as f32,
+        Some(Self {
+            timeline: sequence.to_string(),
+            clip: id.to_string(),
+            at: start as f32,
             label: format!("{times} · {}{suffix}", clip.name),
-        }
+        })
     }
 }
 
@@ -303,15 +337,15 @@ impl TurnEdits {
         {
             return;
         }
-        if before.project == *after.project() && before.settings.name == studio.project_name {
+        let document = after.document();
+        if before.project.same_content(&document) && before.settings.name == after.name() {
             // A no-op editor command can still advance the Studio revision.
             if self.before.is_some() && self.latest_revision == before.revision {
                 self.latest_revision = studio.edit_revision();
             }
             return;
         }
-        self.links
-            .extend(changed_clips(&before.project, after.project()));
+        self.links.extend(changed_clips(&before.project, &document));
         if self.before.is_some() && self.latest_revision != before.revision {
             self.interleaved = true;
         }
@@ -339,39 +373,38 @@ impl TurnEdits {
     }
 }
 
-fn changed_clips(before: &Project, after: &Project) -> Vec<((String, String), EditLink)> {
-    let mut changes = Vec::new();
-    for timeline in &after.timelines {
-        let previous = before.timelines.iter().find(|old| old.id == timeline.id);
-        if previous.is_some_and(|old| std::sync::Arc::ptr_eq(old, timeline)) {
-            continue;
+fn changed_clips(before: &Model, after: &Model) -> Vec<((String, String), EditLink)> {
+    let changes = TableChanges::between(before.items.rows(), after.items.rows());
+    let updated = changes
+        .added
+        .into_iter()
+        .chain(
+            changes
+                .replaced
+                .into_iter()
+                .map(|change| (change.id, change.new)),
+        )
+        .filter_map(|(id, clip)| EditLink::for_clip(after, id, &clip, false));
+    let removed = changes.removed.into_iter().filter_map(|(id, clip)| {
+        let sequence = doc_view::sequence_of(before, &clip)?;
+        if !after.sequences.contains(sequence) {
+            return None;
         }
-        for clip in &timeline.clips {
-            if previous.and_then(|old| old.clip(&clip.id)) != Some(clip.as_ref()) {
-                changes.push((
-                    (timeline.id.clone(), clip.id.clone()),
-                    EditLink::for_clip(timeline, clip, false),
-                ));
-            }
-        }
-        if let Some(previous) = previous {
-            for clip in &previous.clips {
-                if timeline.clip(&clip.id).is_none() {
-                    changes.push((
-                        (timeline.id.clone(), clip.id.clone()),
-                        EditLink::for_clip(timeline, clip, true),
-                    ));
-                }
-            }
-        }
-    }
-    changes
+        EditLink::for_clip(before, id, &clip, true)
+    });
+    updated
+        .chain(removed)
+        .map(|link| ((link.timeline.clone(), link.clip.clone()), link))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::storage::Scratch;
     use super::*;
-    use concat_project::Editor;
+    use concat_doc::commands::Command;
+    use concat_doc::model::Frame;
+    use concat_host::session::Session;
 
     #[test]
     fn shortcuts_require_a_selected_clip_or_a_complete_nonempty_range() {
@@ -401,14 +434,10 @@ mod tests {
     fn a_chat_revert_is_guarded_by_project_epoch_and_other_edits() {
         let before = Checkpoint {
             folder: PathBuf::from("/project"),
-            project: Project::default(),
-            settings: DocumentSettings {
+            project: Document::new(),
+            settings: ProjectSettings {
                 name: "Project".into(),
-                width: 320,
-                height: 180,
-                rate_num: 24,
-                rate_den: 1,
-                canvas: [0, 0, 0, 255],
+                frame: Frame::hd(),
             },
             epoch: 3,
             revision: 10,
@@ -429,20 +458,28 @@ mod tests {
 
     #[test]
     fn restoring_a_chat_checkpoint_leaves_an_editor_history_step() {
-        let mut editor = Editor::new();
-        let before = editor.project().clone();
+        let scratch = Scratch::new();
+        let mut session = Session::open(
+            scratch.path().to_str().unwrap(),
+            ProjectSettings {
+                name: "Project".into(),
+                frame: Frame::hd(),
+            },
+        )
+        .unwrap();
+        let before = session.document();
         for _ in 0..2 {
-            editor
-                .apply(concat_project::Command::AddTrack { bottom: false })
-                .unwrap();
+            session.apply(&Command::AddTrack { bottom: false }).unwrap();
         }
-        let after = editor.project().clone();
-        assert_ne!(after, before);
-        editor.restore_project(before.clone());
-        assert_eq!(editor.project(), &before);
-        assert!(editor.undo());
-        assert_eq!(editor.project(), &after);
-        assert!(editor.redo());
-        assert_eq!(editor.project(), &before);
+        let after = session.document();
+        assert!(!after.same_content(&before));
+        session
+            .restore_project(before.clone(), "Project".into())
+            .unwrap();
+        assert!(session.document().same_content(&before));
+        assert!(session.undo().is_some());
+        assert!(session.document().same_content(&after));
+        assert!(session.redo().is_some());
+        assert!(session.document().same_content(&before));
     }
 }

@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use concat_core::Halt;
+
 use crate::dirs::AppDirs;
 use crate::models;
 
@@ -52,7 +54,7 @@ pub const FIRST_SWITCHABLE: Version = Version::new(0, 3, 0);
 const RELEASES_URL: &str =
     "https://api.github.com/repos/steel0rat/concat-live/releases?per_page=100";
 
-/// What a download that was stopped says.
+/// Cancellation text returned by the skill preparation API.
 pub const CANCELLED: &str = "the download was cancelled";
 
 /// A release's number: `0.2.5`. A tag carries a `v` in front of it.
@@ -455,14 +457,15 @@ pub fn folder(dirs: &AppDirs) -> PathBuf {
     dirs.data.join("updates")
 }
 
-/// Fetches and verifies an immutable release package. Existing packages
-/// and failed partials are preserved without changing an earlier download.
+/// Fetches and verifies an immutable release package.
+/// Reports `(received, total)` bytes and returns [`Halt::Cancelled`] when
+/// cancelled. Existing packages and failed partials are preserved.
 pub fn download_package(
     package: &Package,
     folder: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Halt> {
     download_verified(package, REPO, folder, cancel, progress)
 }
 
@@ -510,10 +513,10 @@ fn download_verified(
     folder: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Halt> {
     validate_package(package, repo, None)?;
     if cancel.load(Ordering::Relaxed) {
-        return Err(CANCELLED.into());
+        return Err(Halt::Cancelled);
     }
     let cache = folder.join(&package.sha256);
     std::fs::create_dir_all(&cache)
@@ -526,7 +529,10 @@ fn download_verified(
                 .len()
                 != package.bytes
         {
-            return Err(format!("the cached package {} has changed", done.display()));
+            return Err(Halt::Failed(format!(
+                "the cached package {} has changed",
+                done.display()
+            )));
         }
         models::verify(&done, &package.sha256)?;
         progress(package.bytes, package.bytes);
@@ -559,7 +565,7 @@ fn download_verified(
     progress(0, package.bytes);
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(CANCELLED.into());
+            return Err(Halt::Cancelled);
         }
         let read = reader
             .read(&mut buffer)
@@ -587,7 +593,10 @@ fn download_verified(
     // A hard link refuses a concurrently published destination.
     if let Err(error) = std::fs::hard_link(&partial, &done) {
         if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return Err(format!("could not publish {}: {error}", done.display()));
+            return Err(Halt::Failed(format!(
+                "could not publish {}: {error}",
+                done.display()
+            )));
         }
         models::verify(&done, &package.sha256)?;
     }
@@ -915,7 +924,7 @@ pub fn restart(project: Option<&Path>) -> Result<(), String> {
 /// Restarts while retaining the current launch's working folders.
 /// The roots are passed to the child without changing this process's environment.
 pub fn restart_with_roots(project: Option<&Path>, roots: &[PathBuf]) -> Result<(), String> {
-    if cfg!(any(target_os = "android", target_os = "ios")) {
+    if cfg!(target_os = "android") {
         return Err("a phone's app is started from its launcher".into());
     }
     let target = std::env::var_os("APPIMAGE")
@@ -1405,6 +1414,26 @@ mod tests {
             std::fs::read(&kept).expect("previous download survives"),
             b"keep old download"
         );
+    }
+
+    #[test]
+    fn an_app_download_reports_a_typed_cancellation() {
+        let folder = tempfile::tempdir().expect("temporary update cache");
+        let file = "Concat-0.3.0-macos-arm64.dmg";
+        let package = Package {
+            file: file.into(),
+            url: format!("https://github.com/{REPO}/releases/download/v0.3.0/{file}"),
+            bytes: 8,
+            sha256: "a".repeat(64),
+        };
+        let result = download_package(
+            &package,
+            folder.path(),
+            &AtomicBool::new(true),
+            &mut |_, _| {},
+        );
+        assert_eq!(result, Err(Halt::Cancelled));
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 
     #[test]

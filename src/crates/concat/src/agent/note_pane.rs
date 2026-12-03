@@ -12,6 +12,7 @@ use slint::{ComponentHandle, Model, SharedString, VecModel};
 
 use super::notes::{Note, NoteAnchor, NoteStatus, TimelineNotes};
 use super::{AgentPane, Submission, agent_client_id, with_pane};
+use crate::doc_view;
 use crate::format::frames_timecode;
 use crate::host::{self, Shell};
 use crate::studio::Studio;
@@ -89,22 +90,23 @@ fn current_anchor(pane: &AgentPane, studio: &Studio) -> NoteAnchor {
     if let [selected] = studio.selection.as_slice()
         && let Some(clip) = studio.clip(selected)
     {
-        let offset = if (clip.start..clip.start + clip.duration).contains(&playhead) {
-            playhead - clip.start
+        let start = doc_view::start_s(clip);
+        let offset = if (start..doc_view::end_s(clip)).contains(&playhead) {
+            playhead - start
         } else {
             0.0
         };
         return NoteAnchor::Clip {
-            clip_id: clip.id.clone(),
+            clip_id: selected.clone(),
             offset,
-            fallback: clip.start + offset,
+            fallback: start + offset,
         };
     }
     NoteAnchor::Point { time: playhead }
 }
 
 fn anchor_label(anchor: &NoteAnchor, studio: &Studio) -> String {
-    let [start, end] = anchor.resolve(studio.timeline());
+    let [start, end] = anchor.resolve(studio.committed());
     let rate = studio.frame_rate();
     let from = frames_timecode(start as f32, rate);
     match anchor {
@@ -120,7 +122,7 @@ fn anchor_label(anchor: &NoteAnchor, studio: &Studio) -> String {
 }
 
 fn wire_note(note: &Note, studio: &Studio) -> Value {
-    let [start, end] = note.anchor.resolve(studio.timeline());
+    let [start, end] = note.anchor.resolve(studio.committed());
     let mut data = json!({
         "id": note.id,
         "text": note.text,
@@ -160,20 +162,17 @@ impl AgentPane {
             .session
             .as_ref()
             .map(|session| PathBuf::from(session.path()));
-        let timeline = studio
-            .session
-            .as_ref()
-            .map(|_| studio.timeline().id.as_str());
+        let timeline = doc_view::showing(studio.committed()).map(|id| id.to_string());
         if self.notes.folder != folder {
-            self.switch_note_project(folder);
+            self.switch_note_project(folder, studio.committed());
         }
-        if self.notes.timeline.as_deref() != timeline {
-            self.notes.timeline = timeline.map(str::to_owned);
+        if self.notes.timeline != timeline {
+            self.notes.timeline = timeline;
         }
         self.publish_note_rows(studio);
     }
 
-    fn switch_note_project(&mut self, folder: Option<PathBuf>) {
+    fn switch_note_project(&mut self, folder: Option<PathBuf>, project: &concat_doc::model::Model) {
         if let Some(app) = self.ui.upgrade() {
             let global = app.global::<Agent>();
             if let Some(previous) = self.notes.folder.take() {
@@ -195,7 +194,7 @@ impl AgentPane {
         self.notes.load_error.clear();
         self.notes.store = None;
         if let Some(folder) = self.notes.folder.as_deref() {
-            match TimelineNotes::load(folder) {
+            match TimelineNotes::for_project(folder, project) {
                 Ok(store) => self.notes.store = Some(store),
                 Err(error) => self.notes.load_error = error,
             }
@@ -291,7 +290,7 @@ impl AgentPane {
             .notes
             .visible()
             .map(|note| {
-                let [start, end] = note.anchor.resolve(studio.timeline());
+                let [start, end] = note.anchor.resolve(studio.committed());
                 TimelineNoteData {
                     id: note.id as i32,
                     start: start as f32,
@@ -369,7 +368,8 @@ impl AgentPane {
     pub(super) fn add_note(&mut self, text: &str) -> bool {
         let mut captured = None;
         self.with_note_studio(|studio| {
-            captured = Some((studio.timeline().id.clone(), current_anchor(self, studio)));
+            captured = doc_view::showing(studio.committed())
+                .map(|id| (id.to_string(), current_anchor(self, studio)));
         });
         let Some((timeline, anchor)) = captured else {
             return false;
@@ -418,9 +418,10 @@ impl AgentPane {
                 if studio.session.as_ref().is_some_and(|session| {
                     Some(Path::new(session.path())) == pane.notes.folder.as_deref()
                 }) && let Some(note) = pane.notes.visible().find(|note| note.id == id as u32)
-                    && note.timeline_id == studio.timeline().id
+                    && doc_view::showing(studio.committed())
+                        .is_some_and(|id| id.to_string() == note.timeline_id)
                 {
-                    target = Some(note.anchor.resolve(studio.timeline())[0] as f32);
+                    target = Some(note.anchor.resolve(studio.committed())[0] as f32);
                 }
             });
             if let Some(target) = target {
@@ -446,12 +447,13 @@ impl AgentPane {
         }
         let mut captured = None;
         self.with_note_studio(|studio| {
-            if sent
-                .iter()
-                .all(|note| note.timeline_id == studio.timeline().id)
-            {
+            let Some(sequence) = doc_view::showing(studio.committed()) else {
+                return;
+            };
+            let timeline = sequence.to_string();
+            if sent.iter().all(|note| note.timeline_id == timeline) {
                 let payload: Vec<_> = sent.iter().map(|note| wire_note(note, studio)).collect();
-                captured = Some((host::project_epoch(), studio.timeline().id.clone(), payload));
+                captured = Some((host::project_epoch(), timeline, payload));
             }
         });
         let Some((epoch, timeline, payload)) = captured else {

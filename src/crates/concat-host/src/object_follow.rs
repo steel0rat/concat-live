@@ -6,10 +6,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use concat_core::frame::Frame;
-use concat_core::time::FrameRate;
+use concat_doc::model::Frame as DocumentFrame;
 use concat_export::{ExportClip, PreviewPlan};
 use concat_media::ReaderPool;
-use concat_project::model::VideoSettings;
 use concat_vision::object_follow::ObjectTracker;
 use concat_vision::stabilize::ANALYSIS_SIDE;
 use concat_vision::stabilize::track::Gray;
@@ -24,7 +23,7 @@ pub struct FollowRequest {
     /// The target clip with its timeline transforms and speed already resolved.
     pub clip: ExportClip,
     /// The output frame to track, including its dimensions and cadence.
-    pub video: VideoSettings,
+    pub video: DocumentFrame,
     /// The object drawn around on the first rendered frame.
     pub region: ObjectRegion,
     /// The first instant of the overlapping video and graphic.
@@ -70,10 +69,10 @@ pub fn analyse(
     cancelled: &AtomicBool,
     mut progress: impl FnMut(f32),
 ) -> Result<FollowResult, FollowError> {
-    let video = request.video;
-    let rate = FrameRate::checked(video.rate_num, video.rate_den)
-        .map(|rate| rate.fps().as_f64())
-        .ok_or(FollowError::NoInterval)?;
+    let video = &request.video;
+    let rate_num = video.rate.num();
+    let rate_den = video.rate.den();
+    let rate = f64::from(rate_num) / f64::from(rate_den);
     if !request.start.is_finite()
         || !request.end.is_finite()
         || request.start < 0.0
@@ -87,17 +86,19 @@ pub fn analyse(
         return Err(FollowError::NoInterval);
     }
 
-    let scale = f64::from(ANALYSIS_SIDE) / f64::from(video.width.max(video.height).max(1));
+    let (frame_width, frame_height) = (video.width.get(), video.height.get());
+    let scale = f64::from(ANALYSIS_SIDE) / f64::from(frame_width.max(frame_height));
     let side = |pixels: u32| ((f64::from(pixels) * scale.min(1.0)).round() as u32).max(2) & !1;
-    let (width, height) = (side(video.width), side(video.height));
+    let (width, height) = (side(frame_width), side(frame_height));
+    let canvas = video.canvas;
     let plan = concat_export::preview_plan(
         std::slice::from_ref(&request.clip),
         width,
         height,
-        video.rate_num,
-        video.rate_den,
-        video.color_space,
-        video.canvas,
+        i64::from(rate_num),
+        i64::from(rate_den),
+        concat_export::ColorSpace::of(&video.color),
+        [canvas.r, canvas.g, canvas.b, canvas.a],
     );
     let pool = ReaderPool::new(FRAME_CACHE_BYTES, 2);
     check_cancelled(cancelled)?;
@@ -126,7 +127,7 @@ pub fn analyse(
         }
     }
     check_cancelled(cancelled)?;
-    let samples = simplify(samples, f64::from(video.width), f64::from(video.height));
+    let samples = simplify(samples, f64::from(frame_width), f64::from(frame_height));
     progress(1.0);
     Ok(FollowResult { samples, lost_at })
 }

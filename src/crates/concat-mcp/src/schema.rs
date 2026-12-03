@@ -149,55 +149,60 @@ fn references(schema: &Value) -> BTreeSet<String> {
     found
 }
 
-/// A definition made short: descriptions to their first sentence, and the
-/// defaults that are whole objects - a style's every field - left out,
-/// the field's own description saying what absent means.
-fn compact(schema: Value) -> Value {
-    match schema {
-        Value::Object(object) => Value::Object(
-            object
-                .into_iter()
-                .filter(|(key, value)| {
-                    !(key == "default" && (value.is_object() || value.is_array()))
-                })
-                .map(|(key, value)| match (key.as_str(), value) {
-                    ("description", Value::String(text)) => {
-                        (key, Value::String(first_sentence(&text)))
-                    }
-                    (_, value) => (key, compact(value)),
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.into_iter().map(compact).collect()),
-        other => other,
-    }
+/// A definition made short: descriptions to their first sentence, and
+/// null or composite defaults left out. A field's own description still
+/// says what omitting it means.
+fn compact(mut schema: Value) -> Value {
+    visit_schema(&mut schema, &mut |fields| {
+        if fields
+            .get("default")
+            .is_some_and(|value| value.is_null() || value.is_object() || value.is_array())
+        {
+            fields.remove("default");
+        }
+        if let Some(Value::String(text)) = fields.get_mut("description") {
+            *text = first_sentence(text);
+        }
+    });
+    schema
 }
 
-/// Remove a string type when the string-valued constant already requires it.
-///
-/// Walk schema keywords only, so data inside defaults and examples is kept.
+/// Remove a string type when a constant or enum already requires it.
 pub(crate) fn omit_redundant_string_types(schema: &mut Value) {
+    visit_schema(schema, &mut |fields| {
+        if fields.get("type").and_then(Value::as_str) == Some("string")
+            && (fields.get("const").is_some_and(Value::is_string)
+                || fields
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| {
+                        !values.is_empty() && values.iter().all(Value::is_string)
+                    }))
+        {
+            fields.remove("type");
+        }
+    });
+}
+
+/// Walk schema keywords without interpreting property names or sample data.
+fn visit_schema(schema: &mut Value, visit: &mut impl FnMut(&mut Map<String, Value>)) {
     let Some(fields) = schema.as_object_mut() else {
         return;
     };
-    if fields.get("type").and_then(Value::as_str) == Some("string")
-        && fields.get("const").is_some_and(Value::is_string)
-    {
-        fields.remove("type");
-    }
+    visit(fields);
     for (keyword, child) in fields {
         match keyword.as_str() {
             "$defs" | "properties" | "patternProperties" | "dependentSchemas" => {
                 if let Some(schemas) = child.as_object_mut() {
                     for schema in schemas.values_mut() {
-                        omit_redundant_string_types(schema);
+                        visit_schema(schema, visit);
                     }
                 }
             }
             "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
                 if let Some(schemas) = child.as_array_mut() {
                     for schema in schemas {
-                        omit_redundant_string_types(schema);
+                        visit_schema(schema, visit);
                     }
                 }
             }
@@ -212,7 +217,7 @@ pub(crate) fn omit_redundant_string_types(schema: &mut Value) {
             | "then"
             | "unevaluatedItems"
             | "unevaluatedProperties" => {
-                omit_redundant_string_types(child);
+                visit_schema(child, visit);
             }
             _ => {}
         }
@@ -503,13 +508,28 @@ mod tests {
     }
 
     #[test]
+    fn compacting_annotations_keeps_properties_with_the_same_name() {
+        let schema = json!({
+            "properties": {
+                "default": {
+                    "type": ["array", "null"],
+                    "default": null,
+                    "description": "A setting. More details.",
+                }
+            },
+        });
+        let compacted = compact(schema);
+        assert_eq!(
+            compacted["properties"]["default"],
+            json!({"type": ["array", "null"], "description": "A setting."})
+        );
+    }
+
+    #[test]
     fn the_tool_list_fits_an_agents_context() {
-        // Every tool's schema sits in the agent's context for the whole
-        // session. Measured at about 162 KB in all once shapes became
-        // editable figures (#288), 61 KB of it the whole edit vocabulary
-        // under edit_apply; cutting nested descriptions to one sentence
-        // saved only 7% and lost what agents need. A type that grows past
-        // these is worth a look before it ships.
+        // The entire catalogue sits in the agent's context for the
+        // duration of a chat. Keep the Concat Live budget even as the
+        // document gains new commands, without dropping tools.
         let toolbox = crate::tools::Toolbox::new();
         let sizes: Vec<(String, usize)> = toolbox
             .list()

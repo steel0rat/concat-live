@@ -10,13 +10,18 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use concat_doc::{
+    Document,
+    model::{Model, SequenceId},
+};
 use concat_export::{Reporter, export_folder::OutputSet, render_review_on};
 use concat_host::{
     Titles,
     export::{ExportSpec, VideoCodec},
     preview::Monitor,
 };
-use concat_project::Project;
+
+use crate::doc_view;
 use slint::ComponentHandle;
 
 use crate::host::{self, Shell};
@@ -29,7 +34,7 @@ const NOTES: &str = "notes.txt";
 
 struct Draft {
     epoch: u64,
-    timeline: String,
+    timeline: SequenceId,
     choosing: bool,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -40,7 +45,7 @@ impl Draft {
             && studio
                 .session
                 .as_ref()
-                .is_some_and(|session| session.project().active_timeline_id == self.timeline)
+                .is_some_and(|session| session.showing() == Some(self.timeline))
     }
 }
 
@@ -87,8 +92,10 @@ pub(crate) fn open(studio: &Studio) {
     let Some(session) = studio.session.as_ref() else {
         return;
     };
-    let timeline = session.project().active();
-    if timeline.duration() <= 0.0 {
+    let Some(timeline) = session.showing() else {
+        return;
+    };
+    if studio.duration() <= 0.0 {
         return;
     }
     Shell::with(|_, app| {
@@ -99,7 +106,7 @@ pub(crate) fn open(studio: &Studio) {
         DRAFT.with(|slot| {
             *slot.borrow_mut() = Some(Draft {
                 epoch: host::project_epoch(),
-                timeline: timeline.id.clone(),
+                timeline,
                 choosing: false,
                 cancel: None,
             })
@@ -112,10 +119,7 @@ pub(crate) fn open(studio: &Studio) {
 }
 
 pub(crate) fn publish(studio: &Studio, app: &App) {
-    let available = studio
-        .session
-        .as_ref()
-        .is_some_and(|session| session.project().active().duration() > 0.0);
+    let available = studio.session.is_some() && studio.duration() > 0.0;
     app.global::<ReviewCopy>().set_available(available);
     let stale = DRAFT.with(|slot| {
         slot.borrow()
@@ -186,7 +190,7 @@ fn start_copy(studio: &mut Studio, app: &App, destination: PathBuf) {
     let Some(session) = studio.session.as_ref() else {
         return;
     };
-    if session.project().active().duration() <= 0.0 {
+    if studio.duration() <= 0.0 {
         return;
     }
     let sheet = app.global::<ReviewCopy>();
@@ -210,7 +214,7 @@ fn start_copy(studio: &mut Studio, app: &App, destination: PathBuf) {
     sheet.set_busy(true);
     let epoch = host::project_epoch();
     let snapshot = Snapshot {
-        project: session.project().clone(),
+        project: session.document(),
         project_dir: PathBuf::from(session.path()),
         name: concat_host::projects::folder_name(&studio.project_name) + "-review",
         titles: Arc::clone(&studio.host.titles),
@@ -292,7 +296,7 @@ fn stage_progress(stage: &'static str, fraction: f32) -> (String, f32) {
 }
 
 struct Snapshot {
-    project: Project,
+    project: Document<Model>,
     project_dir: PathBuf,
     name: String,
     titles: Arc<Titles>,
@@ -309,12 +313,12 @@ impl Snapshot {
         if cancel.load(Ordering::Relaxed) {
             return Err(CopyError::Cancelled);
         }
-        let timeline = self.project.active();
-        let video = timeline.video;
+        let timeline = doc_view::showing(&self.project).ok_or(CopyError::Dimensions)?;
+        let (source_width, source_height) = doc_view::frame_size(&self.project);
         let (width, height) =
-            size::dimensions(video.width, video.height).ok_or(CopyError::Dimensions)?;
-        let notes =
-            crate::agent::review_notes(&self.project_dir, timeline).map_err(CopyError::Notes)?;
+            size::dimensions(source_width, source_height).ok_or(CopyError::Dimensions)?;
+        let notes = crate::agent::review_notes(&self.project_dir, &self.project, timeline)
+            .map_err(CopyError::Notes)?;
         let output = OutputSet::new(destination, &[VIDEO, NOTES]).map_err(CopyError::Storage)?;
         std::fs::write(output.path().join(NOTES), notes).map_err(CopyError::Storage)?;
         let titles = self

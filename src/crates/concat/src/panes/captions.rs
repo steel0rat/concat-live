@@ -19,29 +19,25 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use concat_project::Command;
-use concat_project::caption_translations::{
-    Coverage, Error as TranslationError, Span, language_code,
-};
-use concat_project::model::{ClipKind, TextStyle};
-use concat_project::srt;
+use concat_core::Halt;
+use concat_doc::caption_translations::{Coverage, Error as TranslationError, Span, language_code};
+use concat_doc::commands::{Command, Cue};
+use concat_doc::model::{LaneId, SequenceId, Title};
+use concat_host::captions::{CAPTION_OFFSETS, CAPTION_SIZES, place_captions};
 use concat_speech::JobStage;
 use concat_speech::transcribe::Segment;
 use slint::{ComponentHandle, Model};
 
+use crate::doc_view::{self, Kind};
 use crate::host::{on_ui_in_project, spawn_long_in_project};
 use crate::i18n::{t, tf};
 use crate::panes::Msg;
 use crate::panes::pace::{Pace, Stage, Timings};
 use crate::panes::settings::installed;
+use crate::srt;
 use crate::studio::Studio;
 use crate::ui::CaptionsSheetData;
 
-/// Where a caption sits, by the sheet's row: a frame-height fraction from
-/// the centre, positive down. Bottom, centre, top.
-const CAPTION_OFFSETS: [f64; 3] = [0.35, 0.0, -0.35];
-/// A caption's cap height by the sheet's row, as a fraction of the frame.
-const CAPTION_SIZES: [f64; 3] = [0.04, 0.05, 0.065];
 /// A rough speaking rate, for a script's timing and the speech sheet's
 /// estimate.
 pub const CHARS_PER_SECOND: f32 = 14.0;
@@ -75,7 +71,7 @@ pub enum CaptionsMsg {
     /// The transcriber's worker reporting the stage it is in.
     Progress(JobStage),
     /// The transcriber's worker is done: what was said, or why not.
-    Finished(Result<Vec<Segment>, String>),
+    Finished(Result<Vec<Segment>, Halt>),
     /// Asks for a SubRip file to read in.
     ImportSrt,
     /// The SubRip file chosen: its cues as captions.
@@ -104,8 +100,8 @@ pub struct PreparedSrt {
 pub struct TranslationFile {
     path: PathBuf,
     language: String,
-    track_id: String,
-    timeline: String,
+    lane: LaneId,
+    sequence: SequenceId,
     revision: u64,
     epoch: u64,
 }
@@ -275,22 +271,23 @@ impl CaptionsPane {
                         };
                         let look = subject.look;
                         let (base, font) = caption_base(studio);
-                        let commands: Vec<Command> = segments
+                        let cues: Vec<Cue> = segments
                             .into_iter()
-                            .filter_map(|segment| {
-                                let text = segment.text.trim().to_owned();
-                                (!text.is_empty()).then(|| {
-                                    caption_clip(
-                                        text,
-                                        subject.start + segment.start / subject.speed,
-                                        ((segment.end - segment.start) / subject.speed).max(0.2),
-                                        look,
-                                        base.as_ref(),
-                                    )
-                                })
+                            .filter(|segment| !segment.text.trim().is_empty())
+                            .map(|segment| Cue {
+                                start: doc_view::tick(
+                                    subject.start + segment.start / subject.speed,
+                                ),
+                                len: doc_view::len(
+                                    ((segment.end - segment.start) / subject.speed).max(0.2),
+                                ),
+                                words: segment.text.trim().to_owned(),
                             })
                             .collect();
-                        let count = commands.len();
+                        let count = cues.len();
+                        let commands: Vec<Command> = place_captions(cues, look, base.as_ref())
+                            .into_iter()
+                            .collect();
                         self.open = false;
                         if count == 0 {
                             log::info!("captions: placed none · nothing was said in the clip");
@@ -308,10 +305,10 @@ impl CaptionsPane {
                         }
                     }
                     // Asked for: the sheet is already on its way down.
-                    Err(error) if error.contains("cancel") => self.open = false,
+                    Err(Halt::Cancelled) => self.open = false,
                     // Closed while it ran: the panel is not there to say
                     // it, so the notice does, and the panel too next time.
-                    Err(error) => {
+                    Err(Halt::Failed(error)) => {
                         if !self.open {
                             studio.notify(&error, true);
                         }
@@ -347,9 +344,7 @@ impl CaptionsPane {
     fn import_srt(&mut self, studio: &mut Studio, path: &Path) {
         let cues = std::fs::read(path)
             .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                srt::parse(&String::from_utf8_lossy(&bytes)).map_err(|error| error.to_string())
-            });
+            .map(|bytes| srt::parse(&String::from_utf8_lossy(&bytes)));
         let cues = match cues {
             Ok(cues) => cues,
             Err(error) => {
@@ -363,12 +358,15 @@ impl CaptionsPane {
         };
         let look = self.look();
         let (base, font) = caption_base(studio);
+        let count = cues
+            .iter()
+            .filter(|cue| !cue.text.trim().is_empty())
+            .count();
         let commands = srt_commands(cues, look, base.as_ref());
         if commands.is_empty() {
             self.message = t("captions.noSubtitlesInFile");
             return;
         }
-        let count = commands.len();
         self.open = false;
         log::info!(
             "captions: placed {count} captions from the subtitles in {}",
@@ -393,14 +391,7 @@ impl CaptionsPane {
         if let Some((language, _)) = usize::try_from(index)
             .ok()
             .and_then(|row| row.checked_sub(1))
-            .and_then(|row| {
-                studio
-                    .timeline()
-                    .caption_translations
-                    .languages(studio.timeline(), &lane.track_id)
-                    .into_iter()
-                    .nth(row)
-            })
+            .and_then(|row| translation_versions(studio, lane.lane).into_iter().nth(row))
         {
             self.export_language = Some(language.to_owned());
             self.message.clear();
@@ -420,7 +411,9 @@ impl CaptionsPane {
             self.message = t("captionTranslations.emptyTrack");
             return;
         };
-        let timeline = studio.timeline().id.clone();
+        let Some(sequence) = doc_view::showing(studio.doc()) else {
+            return;
+        };
         let revision = studio.edit_revision();
         let epoch = crate::host::project_epoch();
         crate::host::pick_files_then(
@@ -432,8 +425,8 @@ impl CaptionsPane {
                         TranslationFile {
                             path,
                             language,
-                            track_id: lane.track_id,
-                            timeline,
+                            lane: lane.lane,
+                            sequence,
                             revision,
                             epoch,
                         },
@@ -446,7 +439,7 @@ impl CaptionsPane {
     fn read_translation(&mut self, studio: &mut Studio, request: TranslationFile) {
         if crate::host::project_epoch() != request.epoch
             || studio.edit_revision() != request.revision
-            || studio.timeline().id != request.timeline
+            || doc_view::showing(studio.doc()) != Some(request.sequence)
         {
             self.message = t("captionTranslations.changed");
             return;
@@ -463,17 +456,19 @@ impl CaptionsPane {
                 return;
             }
         };
-        let timeline = studio.timeline();
-        let mut checked = timeline.caption_translations.clone();
-        if let Err(error) =
-            checked.import_srt(timeline, &request.track_id, &request.language, &text)
-        {
+        let doc = studio.doc();
+        let Some(sequence) = doc_view::sequence(doc) else {
+            self.message = t("captionTranslations.changed");
+            return;
+        };
+        let mut checked = sequence.caption_translations.clone();
+        if let Err(error) = checked.import_srt(doc, request.lane, &request.language, &text) {
             self.message = translation_message(&error);
             return;
         }
         let command = Command::ImportCaptionTranslation {
-            timeline_id: request.timeline,
-            track_id: request.track_id,
+            sequence: request.sequence,
+            lane: request.lane,
             language: request.language.clone(),
             srt: text,
         };
@@ -494,15 +489,7 @@ impl CaptionsPane {
         let ui = app.global::<crate::ui::CaptionTranslationControls>();
         let lane = export_lane(studio);
         ui.set_available(lane.is_some());
-        let timeline = studio.timeline();
-        let versions = lane
-            .as_ref()
-            .map(|lane| {
-                timeline
-                    .caption_translations
-                    .languages(timeline, &lane.track_id)
-            })
-            .unwrap_or_default();
+        let versions = lane.map_or_else(Vec::new, |lane| translation_versions(studio, lane.lane));
         let index = self.export_language.as_deref().and_then(|language| {
             versions
                 .iter()
@@ -529,37 +516,48 @@ impl CaptionsPane {
         );
     }
 
-    /// Asks where to write the captions, offering the project's folder
-    /// and its name. A phone has no such dialog: the file is written
-    /// beside the project under a name nothing there has, and handed to
-    /// the phone to put where its file manager shows it.
+    /// Asks where to write the chosen version, offering the project's
+    /// folder and its name.
     fn ask_export_srt(&mut self, studio: &mut Studio) {
         studio.flush_commit();
         let Some(lane) = export_lane(studio) else {
             self.message = t("captions.noCaptionsToExport");
             return;
         };
-        let timeline = studio.timeline();
+        let doc = studio.doc();
+        let Some(sequence) = doc_view::sequence(doc) else {
+            self.message = t("captions.noCaptionsToExport");
+            return;
+        };
         let language = self.export_language.as_deref().filter(|lang| {
-            timeline
-                .caption_translations
-                .languages(timeline, &lane.track_id)
+            translation_versions(studio, lane.lane)
                 .into_iter()
                 .any(|(known, _)| known == *lang)
         });
-        let cues = match timeline
-            .caption_translations
-            .export(timeline, &lane.track_id, language)
-        {
-            Ok(cues) => cues,
-            Err(error) => {
-                self.message = translation_message(&error);
-                return;
+        let cues = if let Some(language) = language {
+            match sequence
+                .caption_translations
+                .export(doc, lane.lane, Some(language))
+            {
+                Ok(cues) => cues
+                    .into_iter()
+                    .map(|cue| srt::Cue {
+                        start: cue.start,
+                        end: cue.end,
+                        text: cue.text,
+                    })
+                    .collect(),
+                Err(error) => {
+                    self.message = translation_message(&error);
+                    return;
+                }
             }
+        } else {
+            srt::title_cues(doc, Some(lane.lane))
         };
         let export = PreparedSrt {
             cues,
-            busiest: lane.busiest && srt::title_lanes(timeline) > 1,
+            busiest: lane.busiest && srt::title_lanes(doc) > 1,
         };
         let suffix = language.map_or_else(String::new, |lang| format!(".{lang}"));
         let name = format!("{}{suffix}.srt", file_stem(studio));
@@ -570,11 +568,6 @@ impl CaptionsPane {
             .as_ref()
             .map(|session| PathBuf::from(session.path()))
             .unwrap_or_else(|| PathBuf::from(crate::studio::home_folder("Documents")));
-        if cfg!(any(target_os = "android", target_os = "ios")) {
-            let path = unique_path(&folder, &name);
-            self.export_srt(studio, &path, export);
-            return;
-        }
         let title = t("captions.exportSrt");
         let family = t("captions.subRipSubtitles");
         crate::host::after_dialog(
@@ -603,8 +596,7 @@ impl CaptionsPane {
     }
 
     /// Writes the captions to `path` as SubRip, and says how many and
-    /// where - on a phone, once the phone has put the file where it shows
-    /// it.
+    /// where.
     fn export_srt(&mut self, studio: &mut Studio, path: &Path, export: PreparedSrt) {
         let PreparedSrt { cues, busiest } = export;
         if let Err(error) = std::fs::write(path, srt::write(&cues)) {
@@ -625,42 +617,13 @@ impl CaptionsPane {
         // Which lane was written goes without saying when it was the
         // selected title's, or the only lane with titles; otherwise the
         // notice says it was the busiest, and how to pick another.
-        let say = move |studio: &mut Studio, place: &str| {
-            // Each key spelled out where it is used: scripts/locales.py
-            // finds the strings the source asks for by reading it.
-            let said = if busiest {
-                tf("captions.exportedBusiestLane", &[&count, &place])
-            } else {
-                tf("captions.exportedCaptions", &[&count, &place])
-            };
-            studio.notify(&said, false);
+        let place = path.display().to_string();
+        let said = if busiest {
+            tf("captions.exportedBusiestLane", &[&count, &place])
+        } else {
+            tf("captions.exportedCaptions", &[&count, &place])
         };
-        let written = path.to_path_buf();
-        let handed = crate::platform::publish_document(
-            path.to_path_buf(),
-            "application/x-subrip",
-            move |result| {
-                crate::host::on_ui(move |studio, _, _| match result {
-                    Ok(place) => say(studio, &place),
-                    Err(error) => {
-                        log::warn!(
-                            "captions: wanted {} handed to the phone's files and it was not: {error}; it stays in the project's folder",
-                            crate::studio::file_name_of(&written.to_string_lossy())
-                        );
-                        studio.notify(
-                            &tf(
-                                "captions.couldNotPublishSubtitles",
-                                &[&written.display(), &error],
-                            ),
-                            true,
-                        );
-                    }
-                });
-            },
-        );
-        if !handed {
-            say(studio, &path.display().to_string());
-        }
+        studio.notify(&said, false);
     }
 
     /// The sheet opened afresh. `clip` is the clip it was opened on, if
@@ -747,15 +710,22 @@ impl CaptionsPane {
         let look = self.look();
         let mut at = f64::from(studio.playhead);
         let (base, font) = caption_base(studio);
-        let commands: Vec<Command> = lines
+        let cues: Vec<Cue> = lines
             .into_iter()
             .map(|(text, seconds)| {
-                let command = caption_clip(text, at, seconds, look, base.as_ref());
+                let cue = Cue {
+                    start: doc_view::tick(at),
+                    len: doc_view::len(seconds),
+                    words: text,
+                };
                 at += seconds;
-                command
+                cue
             })
             .collect();
-        let count = commands.len();
+        let count = cues.len();
+        let commands: Vec<Command> = place_captions(cues, look, base.as_ref())
+            .into_iter()
+            .collect();
         self.open = false;
         log::info!(
             "captions: placed {count} captions from a script, from {:.2} s",
@@ -780,10 +750,19 @@ impl CaptionsPane {
             self.message = t("captions.clipNoLongerTimeline");
             return;
         };
-        let Some(media) = studio.project().media_by_id(&clip.media_id).cloned() else {
+        let Some(media) = doc_view::media_of(studio.committed(), &clip).cloned() else {
             self.message = t("captions.clipHasNoFile");
             return;
         };
+        let stream = match &clip.content {
+            concat_doc::model::Content::Media(cut) => cut.stream,
+            _ => None,
+        };
+        let speed = doc_view::speed(&clip);
+        let window = doc_view::covered(&clip).map_or_else(
+            || doc_view::len_s(&clip) * speed.abs(),
+            |(_, span)| doc_view::dur_secs(span).abs(),
+        );
         let Some((model, megabytes)) = installed(&studio.settings.transcribers)
             .get(self.model)
             .map(|model| (model.id.clone(), model.megabytes))
@@ -793,9 +772,9 @@ impl CaptionsPane {
         };
         let request = concat_speech::transcribe::TranscribeRequest {
             path: media.path.clone(),
-            audio_stream: clip.audio_stream,
-            source_start: clip.source_start,
-            window: clip.duration * clip.speed,
+            audio_stream: stream,
+            source_start: doc_view::in_point_s(&clip),
+            window,
             model_id: model.clone(),
             language: (!concat_speech::transcribe::english_only(&model))
                 .then(|| self.language.clone())
@@ -824,8 +803,8 @@ impl CaptionsPane {
             (Stage::Working, windows * per_window),
         ]);
         self.subject = Some(Subject {
-            start: clip.start,
-            speed: clip.speed,
+            start: doc_view::start_s(&clip),
+            speed,
             look: self.look(),
             model,
             windows,
@@ -835,11 +814,23 @@ impl CaptionsPane {
         let epoch = crate::host::project_epoch();
         spawn_long_in_project(
             move || {
-                transcriber.transcribe(&dirs, &request, move |stage| {
+                let report = move |stage: JobStage| {
                     on_ui_in_project(epoch, move |studio, _, _| {
                         studio.handle(Msg::Captions(CaptionsMsg::Progress(stage)));
                     });
-                })
+                };
+                // In a process of its own where the machine can start one:
+                // whisper failing there costs the captions one run and never
+                // the editor (#673, #736, #715). CONCAT_TRANSCRIBE_IN_PROCESS
+                // keeps it here.
+                if std::env::var_os("CONCAT_TRANSCRIBE_IN_PROCESS").is_none()
+                    && let Ok(program) = std::env::current_exe()
+                    && let Some(heard) =
+                        concat_speech::apart::transcribe(&program, &dirs, &request, report)
+                {
+                    return heard;
+                }
+                transcriber.transcribe(&dirs, &request, report)
             },
             |studio, _, _, result| studio.handle(Msg::Captions(CaptionsMsg::Finished(result))),
         );
@@ -1011,24 +1002,24 @@ fn language_at(index: i32) -> Option<String> {
 /// Imported cues keep the file's timing, including captions shorter than
 /// generated speech segments. The title command applies the engine's minimum
 /// clip duration where needed.
-fn srt_commands(cues: Vec<srt::Cue>, look: (f64, f64), base: Option<&TextStyle>) -> Vec<Command> {
-    cues.into_iter()
+fn srt_commands(cues: Vec<srt::Cue>, look: (f64, f64), base: Option<&Title>) -> Vec<Command> {
+    let cues = cues
+        .into_iter()
         .filter(|cue| !cue.text.trim().is_empty())
-        .map(|cue| {
-            caption_clip(
-                cue.text.trim().to_owned(),
-                cue.start,
-                cue.end - cue.start,
-                look,
-                base,
-            )
+        .map(|cue| Cue {
+            start: cue.start,
+            len: (cue.end - cue.start)
+                .to_len()
+                .unwrap_or(concat_doc::commands::MIN_LEN),
+            words: cue.text.trim().to_owned(),
         })
-        .collect()
+        .collect();
+    place_captions(cues, look, base).into_iter().collect()
 }
 
 /// The lane an SRT export writes out.
 struct ExportLane {
-    track_id: String,
+    lane: LaneId,
     /// Chosen as the lane with the most titles, not by a selected title.
     busiest: bool,
 }
@@ -1039,21 +1030,31 @@ struct ExportLane {
 /// else in the document tells them apart (see `srt::busiest_title_lane`).
 /// None when the timeline has no title.
 fn export_lane(studio: &Studio) -> Option<ExportLane> {
+    let doc = studio.doc();
+    let sequence = doc_view::showing(doc)?;
     let selected = studio
         .sole_selection()
         .and_then(|id| studio.clip(&id))
-        .filter(|clip| clip.kind == ClipKind::Text)
-        .map(|clip| clip.track_id.clone());
+        .filter(|clip| studio.kind(clip) == Kind::Text)
+        .filter(|clip| doc_view::sequence_of(doc, clip) == Some(sequence))
+        .map(|clip| clip.lane);
     match selected {
-        Some(track_id) => Some(ExportLane {
-            track_id,
+        Some(lane) => Some(ExportLane {
+            lane,
             busiest: false,
         }),
-        None => srt::busiest_title_lane(studio.timeline()).map(|track_id| ExportLane {
-            track_id,
+        None => srt::busiest_title_lane(doc).map(|lane| ExportLane {
+            lane,
             busiest: true,
         }),
     }
+}
+
+fn translation_versions(studio: &Studio, lane: LaneId) -> Vec<(&str, Coverage)> {
+    let doc = studio.doc();
+    doc_view::sequence(doc).map_or_else(Vec::new, |sequence| {
+        sequence.caption_translations.languages(doc, lane)
+    })
 }
 
 /// The name an export is offered under: the project's, as one file name,
@@ -1062,7 +1063,7 @@ fn file_stem(studio: &Studio) -> String {
     let name = studio
         .session
         .as_ref()
-        .map(|session| session.settings().name)
+        .map(|session| session.name().to_owned())
         .unwrap_or_default();
     let stem: String = name
         .trim()
@@ -1081,23 +1082,6 @@ fn file_stem(studio: &Studio) -> String {
     } else {
         stem.to_owned()
     }
-}
-
-/// `name` in `dir`, or `name (2)`, `name (3)`... until nothing there is
-/// written over.
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
-    let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
-        _ => (name, ""),
-    };
-    (2..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|path| !path.exists())
-        .unwrap_or(first)
 }
 
 /// [`CaptionsPane::subject_clip`] with the studio taken out: `selected`
@@ -1127,25 +1111,22 @@ struct Source {
 /// The clips on the current timeline that have sound, in the order they
 /// play: an audio clip, or a video whose file has an audio stream.
 fn sources(studio: &Studio) -> Vec<Source> {
-    let project = studio.project();
-    let mut clips: Vec<_> = studio
-        .timeline()
-        .clips
-        .iter()
-        .filter(|clip| studio.clip_has_sound(clip))
-        .map(|clip| {
-            let name = project
-                .media_by_id(&clip.media_id)
+    let doc = studio.doc();
+    let mut clips: Vec<_> = doc_view::items(doc)
+        .into_iter()
+        .filter(|(_, clip)| studio.clip_has_sound(clip))
+        .map(|(id, clip)| {
+            let name = doc_view::media_of(doc, clip)
                 .map_or(clip.name.as_str(), |media| media.name.as_str());
-            (clip.start, clip.id.clone(), name.to_owned())
+            (clip.start, id, name.to_owned())
         })
         .collect();
-    clips.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    clips.sort_by_key(|(start, id, _)| (*start, *id));
     clips
         .into_iter()
         .map(|(start, id, name)| Source {
-            id,
-            label: source_label(&name, start),
+            id: id.to_string(),
+            label: source_label(&name, doc_view::secs(start)),
         })
         .collect()
 }
@@ -1162,52 +1143,11 @@ fn source_label(name: &str, start: f64) -> String {
     }
 }
 
-/// One caption as a title clip: its words, when and for how long, and
-/// its look.
-fn caption_clip(
-    text: String,
-    start: f64,
-    duration: f64,
-    look: (f64, f64),
-    base: Option<&TextStyle>,
-) -> Command {
-    let (offset_y, font_size) = look;
-    // The kept look where there is one - family, weight, colours, stroke,
-    // shadow, background - at the caption's own size and place; the
-    // bundled face otherwise.
-    let style = match base {
-        Some(base) => TextStyle {
-            content: text,
-            font_size,
-            max_width: 0.0,
-            max_height: 0.0,
-            // Runs are some words' looks, and these are other words.
-            runs: Vec::new(),
-            ..base.clone()
-        },
-        None => TextStyle {
-            content: text,
-            font_family: "Hanken Grotesk".to_owned(),
-            font_size,
-            font_weight: 600.0,
-            ..TextStyle::default()
-        },
-    };
-    Command::AddTextClip {
-        track_id: None,
-        above: true,
-        start,
-        style: Some(style),
-        duration: Some(duration),
-        offset_y: Some(offset_y),
-    }
-}
-
 /// The look captions are set in, before their own size and place: the
 /// text preset picked on the sheet (`Preferences::caption_style`), with
 /// the font it brings registered on the project in the same undo step;
 /// or, for the plain preset or none, the look a title was kept as.
-fn caption_base(studio: &Studio) -> (Option<TextStyle>, Option<Command>) {
+fn caption_base(studio: &Studio) -> (Option<Title>, Option<Command>) {
     let picked = studio
         .prefs
         .caption_style
@@ -1220,7 +1160,14 @@ fn caption_base(studio: &Studio) -> (Option<TextStyle>, Option<Command>) {
             crate::presets::install_font(&studio.host.dirs, preset)
                 .map(|(family, path)| Command::AddFont { family, path }),
         ),
-        None => (studio.prefs.title_style.clone(), None),
+        None => (
+            studio
+                .prefs
+                .title_look
+                .as_ref()
+                .map(crate::prefs::TitleLook::to_title),
+            None,
+        ),
     }
 }
 
@@ -1328,28 +1275,21 @@ fn wrap_caption(sentence: &str) -> Vec<String> {
 mod tests {
     use super::{script_captions, source_label};
 
+    /// A file's cues land as one edit, a short one and a two-line one
+    /// kept as they were, and the captions written out read back as the
+    /// file's own cues.
     #[test]
     fn imported_srt_preserves_short_cues_and_multiline_text() {
-        let cues = concat_project::srt::parse(
+        let cues = crate::srt::parse(
             "1\n00:00:01,000 --> 00:00:01,100\nOlá\nAção\n\n2\n00:00:02,000 --> 00:00:03,000\nFim\n",
-        ).unwrap();
-        let commands = super::srt_commands(cues.clone(), (0.35, 0.04), None);
-        let mut editor = concat_project::Editor::new();
-        editor
-            .apply(concat_project::Command::Batch { commands })
-            .unwrap();
-        let exported = concat_project::srt::write(&concat_project::srt::title_cues(
-            editor.project().active(),
-            None,
-        ));
-        assert_eq!(concat_project::srt::parse(&exported).unwrap(), cues);
-        assert!(editor.undo());
-        assert!(editor.project().active().clips.is_empty());
-        assert!(editor.redo());
-        assert_eq!(
-            concat_project::srt::title_cues(editor.project().active(), None).len(),
-            2
         );
+        let commands = super::srt_commands(cues.clone(), (0.35, 0.04), None);
+        assert_eq!(commands.len(), 1, "one edit, so one undo takes them all");
+        let mut bench = crate::doc_view::bench::Bench::new();
+        bench.apply(&concat_doc::commands::Command::Batch { commands });
+        let exported = crate::srt::write(&crate::srt::title_cues(bench.doc(), None));
+        assert_eq!(crate::srt::parse(&exported), cues);
+        assert_eq!(crate::srt::title_cues(bench.doc(), None).len(), 2);
     }
 
     /// The panel floats over a live editor: a clip with sound selected
@@ -1406,9 +1346,9 @@ mod tests {
 
     #[test]
     fn imported_srt_ignores_empty_captions() {
-        let cues = vec![concat_project::srt::Cue {
-            start: 0.0,
-            end: 1.0,
+        let cues = vec![crate::srt::Cue {
+            start: concat_doc::Tick::ZERO,
+            end: crate::doc_view::tick(1.0),
             text: "  ".into(),
         }];
         assert!(super::srt_commands(cues, (0.35, 0.04), None).is_empty());

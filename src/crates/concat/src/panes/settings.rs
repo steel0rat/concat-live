@@ -7,6 +7,9 @@
 //! Everything on the sheet is a preference or follows from one, so most
 //! messages do three things: change the pane, write the preference, and
 //! apply it - to the downloaders, to the server, to the words on screen.
+//! The server's address and token are the exception: what is typed there
+//! is a draft, checked as it is typed and applied only on Apply, because
+//! applying can stop what callers are running (see [`super::server_edit`]).
 //! The model lists are the one part with a worker behind them: a download
 //! reports as [`SettingsMsg::ModelProgress`] and ends as
 //! [`SettingsMsg::ModelFinished`], and the lists are rebuilt from what is
@@ -19,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use concat_core::Halt;
 use concat_host::models::SourcePreference;
 use concat_host::updates::{self, Fixed, Installed, Release, Standing, Version};
 use slint::{ModelRc, SharedString, VecModel};
@@ -27,7 +31,7 @@ use crate::close_window;
 use crate::host::{on_ui, spawn_long};
 use crate::i18n::{self, t, tf};
 use crate::keymap;
-use crate::panes::Msg;
+use crate::panes::{Msg, server_edit};
 use crate::platform;
 use crate::prefs;
 use crate::studio::Studio;
@@ -57,7 +61,8 @@ pub enum SettingsMsg {
     /// The log level's row: an index into [`LOG_LEVELS`].
     LogLevelChanged(i32),
     PlayheadStopsChanged(bool),
-    /// The proxies switch: whether large files get a smaller copy to play.
+    /// The scrub copies switch: whether every video gets a small copy that
+    /// a scrub reads; see `Preferences::scrub_copies`.
     ProxiesChanged(bool),
     /// The remember-layout switch: whether a launch opens on the last
     /// session's panels and window size.
@@ -74,10 +79,19 @@ pub enum SettingsMsg {
     LiveWorkspaceChanged(PathBuf),
     /// The address half of where the server listens; the port is its own
     /// field, so a person types "127.0.0.1" and "7420" and never a colon.
+    /// These four change the page's draft and nothing else.
     ServerHostEdited(String),
     ServerPortEdited(i32),
     ServerTokenEdited(String),
     ServerTokenGenerated,
+    /// The draft put into effect. `stop_jobs` is the person's answer to
+    /// being told that a restart stops the jobs callers are running:
+    /// without it, a restart with jobs running asks first.
+    ServerApply {
+        stop_jobs: bool,
+    },
+    /// The draft dropped: the fields show what is in effect again.
+    ServerRevert,
     /// Make this the model the engine uses.
     ModelActivated(String),
     ModelDownload(String),
@@ -105,7 +119,7 @@ pub enum SettingsMsg {
     /// A download's worker is done: the model on disk, or why not.
     ModelFinished {
         id: String,
-        result: Result<(), String>,
+        result: Result<(), Halt>,
     },
     /// The Version page asks GitHub for the releases.
     CheckUpdates,
@@ -114,7 +128,7 @@ pub enum SettingsMsg {
     /// A verified app waits for an idle editor before it replaces the bundle.
     AppPrepared {
         version: Version,
-        result: Result<updates::PreparedApp, String>,
+        result: Result<updates::PreparedApp, Halt>,
     },
     /// A verified skill waits until the current chat request has finished.
     SkillPrepared(Result<Option<updates::skill::InstalledSkill>, String>),
@@ -137,13 +151,16 @@ pub enum SettingsMsg {
     /// The switch's worker is done: what it did, or why not.
     InstallFinished {
         version: Version,
-        result: Result<Installed, String>,
+        result: Result<Installed, Halt>,
     },
 }
 
 /// The Version page's index in the column of pages.
 const VERSION_PAGE: i32 = 6;
 const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// The Scripts and apps page's index: leaving it drops what was typed
+/// there and not applied.
+const SERVER_PAGE: i32 = 4;
 /// The Shortcuts page's index, which the launch screen's Keyboard
 /// shortcuts card opens the sheet on.
 pub const SHORTCUTS_PAGE: i32 = 7;
@@ -238,6 +255,19 @@ fn failure_line(failure: &concat_host::models::Failure) -> String {
     }
 }
 
+/// A field's note on the Scripts and apps page, as the page says it
+/// beside the field; empty for none.
+fn note_line(note: Option<server_edit::Note>) -> String {
+    match note {
+        None => String::new(),
+        Some(server_edit::Note::NotAnAddress) => t("settings.addressNote"),
+        Some(server_edit::Note::NotAPort) => t("settings.portNote"),
+        Some(server_edit::Note::WeakToken) => {
+            tf("settings.tokenNote", &[&concat_server::MIN_TOKEN_CHARS])
+        }
+    }
+}
+
 /// The models of a kind that are on disk, in the settings' order: the
 /// rows of a sheet's model list.
 pub fn installed(models: &[ModelState]) -> Vec<&ModelState> {
@@ -268,6 +298,12 @@ pub struct SettingsPane {
     /// Why the server is not running when the switch is on: the bind that
     /// failed. Empty while it runs, or is off.
     pub server_error: String,
+    /// The Scripts and apps page's address, port and token as typed and
+    /// not yet applied.
+    server_draft: server_edit::Draft,
+    /// Why the last Apply did not take: the new address could not be
+    /// listened on. The draft stays, and so does what was in effect.
+    server_apply_error: String,
     /// The transcriber models, installed or not.
     pub transcribers: Vec<ModelState>,
     /// The voice models, installed or not.
@@ -412,6 +448,7 @@ impl SettingsPane {
                 }
             }
             SettingsMsg::Open => {
+                self.drop_server_draft();
                 self.refresh(studio);
                 self.open = true;
             }
@@ -421,8 +458,15 @@ impl SettingsPane {
                 // with the sheet.
                 self.capturing = None;
                 self.open = false;
+                self.drop_server_draft();
             }
             SettingsMsg::PageChanged(index) => {
+                // What was typed on the server's page and not applied goes
+                // with the page: an edit that waited out of sight would be
+                // applied, later, by someone who forgot it was there.
+                if index != SERVER_PAGE {
+                    self.drop_server_draft();
+                }
                 self.tab = index;
                 // The Version page looks for the releases the first time it
                 // is opened in a run, so it has something to say and to list
@@ -452,14 +496,6 @@ impl SettingsPane {
                 keymap::reset_all(&mut studio.prefs);
                 studio.prefs.save(&studio.host.dirs);
             }
-            // A phone has no folder to show: the log goes to its share sheet.
-            #[cfg(target_os = "android")]
-            SettingsMsg::ShowLog => {
-                if let Err(error) = platform::share_log() {
-                    studio.notify(&i18n::tf("settings.couldNotShareLog", &[&error]), true);
-                }
-            }
-            #[cfg(not(target_os = "android"))]
             SettingsMsg::ShowLog => {
                 // The file this run is writing, when there is one, so the
                 // manager opens with it selected; the folder when there is
@@ -511,10 +547,10 @@ impl SettingsPane {
                 studio.seek(at);
             }
             SettingsMsg::ProxiesChanged(on) => {
-                log::info!("settings: Proxies {}", on_off(on));
-                studio.prefs.proxies = on;
+                log::info!("settings: Scrub copies {}", on_off(on));
+                studio.prefs.scrub_copies = Some(on);
                 studio.prefs.save(&studio.host.dirs);
-                // On, the media already in the project gets its proxies
+                // On, the media already in the project gets its scrub copies
                 // straight away (refresh_art's stamp holds the switch);
                 // off, playback reads the files from the next frame.
             }
@@ -579,29 +615,33 @@ impl SettingsPane {
                     }
                 }
             }
+            // A keystroke at a time, and only the draft: nothing is saved
+            // and the server runs on until Apply.
             SettingsMsg::ServerHostEdited(text) => {
                 log::debug!("settings: Address edited");
-                self.change_server(studio, |server| {
-                    let (_, port) = split_listen(&server.listen);
-                    server.listen = join_listen(&text, port);
-                });
+                self.server_draft.host = Some(text);
+                self.server_apply_error.clear();
             }
             SettingsMsg::ServerPortEdited(port) => {
-                let port = port.clamp(0, 65535) as u16;
-                log::debug!("settings: Port {port}");
-                self.change_server(studio, |server| {
-                    let (host, _) = split_listen(&server.listen);
-                    server.listen = join_listen(&host, port);
-                });
+                log::debug!("settings: Port edited to {port}");
+                self.server_draft.port = Some(port);
+                self.server_apply_error.clear();
             }
             SettingsMsg::ServerTokenEdited(text) => {
                 // Never the token itself.
                 log::debug!("settings: Token edited");
-                self.change_server(studio, |server| server.token = text.trim().to_owned());
+                self.server_draft.token = Some(text);
+                self.server_apply_error.clear();
             }
             SettingsMsg::ServerTokenGenerated => {
-                log::info!("settings: Token new");
-                self.change_server(studio, |server| server.token = new_token());
+                log::info!("settings: New token");
+                self.server_draft.token = Some(new_token());
+                self.server_apply_error.clear();
+            }
+            SettingsMsg::ServerApply { stop_jobs } => self.apply_server_draft(studio, stop_jobs),
+            SettingsMsg::ServerRevert => {
+                log::info!("settings: Revert");
+                self.drop_server_draft();
             }
             SettingsMsg::ModelActivated(id) => {
                 if self.is_transcriber(&id) {
@@ -700,7 +740,13 @@ impl SettingsPane {
                         }
                         studio.prefs.save(&studio.host.dirs);
                     }
-                    Err(error) => match &failure {
+                    // The person stopped it, and knows: nothing is said.
+                    // It used to put up the downloader's own words,
+                    // "download cancelled", as an error and in English
+                    // whatever the language, because a cancel was an
+                    // error like any other.
+                    Err(Halt::Cancelled) => {}
+                    Err(Halt::Failed(error)) => match &failure {
                         Some(failure) => studio.notify(&failure_line(failure), true),
                         None => studio.notify(&error, true),
                     },
@@ -719,12 +765,13 @@ impl SettingsPane {
                         self.update_status = tf("settings.updateQueued", &[&version]);
                         self.pending_app = Some((version, prepared));
                     }
-                    Ok(_) => self.install = None,
-                    Err(_) if self.install_cancel.load(Ordering::Relaxed) => self.install = None,
-                    Err(error) => {
+                    Ok(_) | Err(Halt::Cancelled) => self.install = None,
+                    Err(Halt::Failed(error)) => {
                         self.install = None;
-                        self.update_status =
-                            tf("settings.updatePrepareFailed", &[&version, &error]);
+                        if !self.install_cancel.load(Ordering::Relaxed) {
+                            self.update_status =
+                                tf("settings.updatePrepareFailed", &[&version, &error]);
+                        }
                     }
                 }
                 self.apply_ready_update(studio);
@@ -843,11 +890,11 @@ impl SettingsPane {
                         studio.notify(&tf("settings.packageOpened", &[&version]), false);
                     }
                     // A cancel is a choice, not a failure worth a toast.
-                    Err(_) if self.install_cancel.load(Ordering::Relaxed) => {
+                    Err(Halt::Cancelled) => {
                         crate::agent::resume_after_update();
                         log::info!("update: switching to {version} cancelled");
                     }
-                    Err(error) => {
+                    Err(Halt::Failed(error)) => {
                         crate::agent::resume_after_update();
                         self.update_status = tf("settings.couldNotInstall", &[&version, &error]);
                         log::warn!(
@@ -902,24 +949,28 @@ impl SettingsPane {
         );
         spawn_long(
             move || {
-                let result = updates::fetch_package(&release, kind).and_then(|package| {
-                    let mut report = |received: u64, total: u64| {
-                        on_ui(move |studio, _, _| {
-                            studio.handle(Msg::Settings(SettingsMsg::InstallProgress {
+                let result = updates::fetch_package(&release, kind)
+                    .map_err(Halt::Failed)
+                    .and_then(|package| {
+                        let mut report = |received: u64, total: u64| {
+                            let message = SettingsMsg::InstallProgress {
                                 fetched: received as f32 / 1_000_000.0,
                                 total: total as f32 / 1_000_000.0,
-                            }));
-                        });
-                    };
-                    updates::download_package(&package, &folder, &cancel, &mut report)
-                });
+                            };
+                            on_ui(move |studio, _, _| studio.handle(Msg::Settings(message)));
+                        };
+                        updates::download_package(&package, &folder, &cancel, &mut report)
+                    });
                 if kind == updates::PackageKind::Dmg {
-                    let result = result.and_then(|path| updates::prepare_app(&path, version));
+                    let result = result.and_then(|path| {
+                        updates::prepare_app(&path, version).map_err(Halt::Failed)
+                    });
                     SettingsMsg::AppPrepared { version, result }
                 } else {
                     SettingsMsg::InstallFinished {
                         version,
-                        result: result.and_then(|path| updates::install(&path, kind)),
+                        result: result
+                            .and_then(|path| updates::install(&path, kind).map_err(Halt::Failed)),
                     }
                 }
             },
@@ -1036,10 +1087,12 @@ impl SettingsPane {
         self.update_status = tf("settings.installingApp", &[&version]);
         spawn_long(
             move || {
-                updates::install_prepared_app(&prepared).map(|backup| {
-                    log::info!("update: previous app preserved at {}", backup.display());
-                    Installed::Replaced
-                })
+                updates::install_prepared_app(&prepared)
+                    .map(|backup| {
+                        log::info!("update: previous app preserved at {}", backup.display());
+                        Installed::Replaced
+                    })
+                    .map_err(Halt::Failed)
             },
             move |studio, _, _, result| {
                 studio.handle(Msg::Settings(SettingsMsg::InstallFinished {
@@ -1093,11 +1146,156 @@ impl SettingsPane {
         );
     }
 
-    /// Starts or stops the API's server to match the preferences. A server
-    /// already running is stopped first, so an edited address or token
-    /// takes effect; a bind that fails turns the switch back off and says
-    /// why on the page.
+    /// Drops what was typed on the server's page and not applied.
+    fn drop_server_draft(&mut self) {
+        self.server_draft = server_edit::Draft::default();
+        self.server_apply_error.clear();
+    }
+
+    /// The server's address and token as they are in effect, which the
+    /// draft is shown over and compared with.
+    fn server_applied(&self, studio: &Studio) -> (String, String) {
+        let prefs = self.server_prefs(&studio.prefs);
+        let token = match &studio.host.server {
+            // A token the server minted for itself is shown where a
+            // chosen one would be typed: it is how a caller gets in.
+            Some(server) if prefs.token.is_empty() => server.token(),
+            _ => prefs.token.clone(),
+        };
+        (prefs.listen.clone(), token)
+    }
+
+    /// Apply: the draft checked once more, and then put into effect with
+    /// as little stopped as it takes - nothing for a token, a restart only
+    /// for an address the server does not listen on, and that asked about
+    /// first while callers have jobs running.
+    fn apply_server_draft(&mut self, studio: &mut Studio, stop_jobs: bool) {
+        let (listen, token) = self.server_applied(studio);
+        let applied = server_edit::Applied {
+            listen: &listen,
+            token: &token,
+            dynamic_port: self.live_server.is_some(),
+        };
+        let plan = match self.server_draft.plan(applied) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                self.drop_server_draft();
+                return;
+            }
+            // The button is not pressable while a field is wrong; a press
+            // that arrives anyway saves nothing.
+            Err(note) => {
+                log::debug!("settings: Apply refused, {note:?}");
+                return;
+            }
+        };
+        let state = match (
+            &studio.host.server,
+            self.server_prefs(&studio.prefs).enabled,
+        ) {
+            (Some(_), _) => server_edit::Server::Running,
+            (None, true) => server_edit::Server::Failed,
+            (None, false) => server_edit::Server::Off,
+        };
+        let step = server_edit::step(state, &plan);
+        let jobs = studio
+            .host
+            .server
+            .as_ref()
+            .map_or(0, concat_server::Server::running_jobs);
+        if step == server_edit::Step::Restart && jobs > 0 && !stop_jobs {
+            log::info!("settings: Apply asks first, {jobs} running jobs would stop");
+            studio.confirm = Some(crate::studio::Confirm::StopServerJobs { jobs });
+            return;
+        }
+        log::info!(
+            "settings: Apply, {}{}",
+            if plan.moved {
+                format!("address {}", plan.listen)
+            } else {
+                "same address".to_owned()
+            },
+            if plan.token.is_some() {
+                ", new token"
+            } else {
+                ""
+            }
+        );
+        let preferences = self.server_prefs_mut(&mut studio.prefs);
+        let before = preferences.clone();
+        preferences.listen.clone_from(&plan.listen);
+        if let Some(token) = &plan.token {
+            preferences.token.clone_from(token);
+        }
+        match step {
+            server_edit::Step::Save => {}
+            server_edit::Step::SwapToken => {
+                let Some(server) = &studio.host.server else {
+                    return;
+                };
+                let chosen = Some(preferences.token.as_str()).filter(|t| !t.is_empty());
+                if let Err(error) = server.set_token(chosen) {
+                    // Checked as typed, so not expected; nothing changed.
+                    log::warn!("settings: the token was not taken, {error}");
+                    *self.server_prefs_mut(&mut studio.prefs) = before;
+                    self.server_apply_error = error;
+                    return;
+                }
+                log::info!(
+                    "server: the token changed while it runs; {} callers already in stay in, and {} running jobs run on",
+                    server.connections(),
+                    server.running_jobs()
+                );
+                // Said, because a token is often changed to shut someone
+                // out, and changing it does not hang up who is in already:
+                // the switch does.
+                studio.notify(&t("settings.tokenApplied"), false);
+            }
+            server_edit::Step::Restart | server_edit::Step::Start => {
+                let restarting = studio.host.server.is_some();
+                if jobs > 0 {
+                    log::info!("server: restarting for a new address stops {jobs} running jobs");
+                }
+                if let Err(error) = self.restart_server(studio) {
+                    // The new address could not be listened on: what was
+                    // in effect comes back, and the draft stays to be
+                    // corrected, with why beside Apply.
+                    log::warn!("server: could not listen on {}: {error}", plan.listen);
+                    *self.server_prefs_mut(&mut studio.prefs) = before;
+                    if restarting {
+                        let _ = self.restart_server(studio);
+                    }
+                    self.server_apply_error = error;
+                    return;
+                }
+                if let Some(address) = studio.host.server.as_ref().and_then(|s| s.json_addr()) {
+                    log::info!("server: restarted, listening on {address}");
+                }
+            }
+        }
+        if self.live_server.is_none() {
+            studio.prefs.save(&studio.host.dirs);
+        }
+        self.drop_server_draft();
+    }
+
+    /// Starts or stops the API's server to match the preferences, as the
+    /// switch and the launch do. A bind that fails turns the switch back
+    /// off and says why on the page.
     fn apply_server(&mut self, studio: &mut Studio) {
+        if let Err(error) = self.restart_server(studio) {
+            self.server_prefs_mut(&mut studio.prefs).enabled = false;
+            if self.live_server.is_none() {
+                studio.prefs.save(&studio.host.dirs);
+            }
+            studio.notify(&error, true);
+        }
+    }
+
+    /// The server stopped, if one runs, and started again on the
+    /// preferences if the switch is on. Why it could not start, if it
+    /// could not; the page's line under the switch says so either way.
+    fn restart_server(&mut self, studio: &mut Studio) -> Result<(), String> {
         if studio.live_enabled {
             crate::live::invalidate_server();
         }
@@ -1115,14 +1313,14 @@ impl SettingsPane {
         let roots = self.server_roots(live_enabled);
         let prefs = self.server_prefs(&studio.prefs);
         if !prefs.enabled {
-            return;
+            return Ok(());
         }
-        // A token being typed is weak until it is long enough; the switch
-        // stays on and the server waits for it, rather than the switch
-        // flipping off at the first keystroke.
+        // Only a preferences file from before Apply checked the token, or
+        // one edited by hand, can hold a weak one: the switch stays on and
+        // the page says what the token needs.
         if !prefs.token.is_empty() && concat_server::check_token(&prefs.token).is_err() {
             self.server_error = tf("settings.tokenTooWeak", &[&concat_server::MIN_TOKEN_CHARS]);
-            return;
+            return Ok(());
         }
         let window = live_enabled.then(crate::live::Window::new);
         let started = prefs
@@ -1153,14 +1351,13 @@ impl SettingsPane {
                 })
             });
         match started {
-            Ok(server) => studio.host.server = Some(server),
+            Ok(server) => {
+                studio.host.server = Some(server);
+                Ok(())
+            }
             Err(error) => {
-                self.server_prefs_mut(&mut studio.prefs).enabled = false;
-                if self.live_server.is_none() {
-                    studio.prefs.save(&studio.host.dirs);
-                }
                 self.server_error = error.clone();
-                studio.notify(&error, true);
+                Err(error)
             }
         }
     }
@@ -1350,6 +1547,14 @@ impl SettingsPane {
                     }),
             );
         }
+        let (listen, token) = self.server_applied(studio);
+        let applied = server_edit::Applied {
+            listen: &listen,
+            token: &token,
+            dynamic_port: self.live_server.is_some(),
+        };
+        let server_host = self.server_draft.host(applied);
+        let server_notes = self.server_draft.notes(applied);
         SettingsData {
             open: self.open,
             tab: self.tab,
@@ -1361,31 +1566,32 @@ impl SettingsPane {
                 .position(|level| *level == log::max_level())
                 .unwrap_or(2) as i32,
             playhead_stops: self.playhead_stops,
-            proxies: studio.prefs.proxies,
+            proxies: studio.prefs.scrub_copies(),
             remember_layout: studio.prefs.remembers_layout(),
             layout_switchable: !crate::platform::phone(),
             gpu: !studio.prefs.draws_in_software(),
             gpu_switchable: cfg!(any(windows, target_os = "linux", target_os = "macos")),
-            shares_log: cfg!(target_os = "android"),
             magnetic: studio.prefs.magnetic(),
             download_source: self.download_source as i32,
             download_base: self.download_base.as_str().into(),
             server_enabled: server_prefs.enabled,
-            server_host: split_listen(&server_prefs.listen).0.into(),
-            server_port: i32::from(split_listen(&server_prefs.listen).1),
-            server_token: match &studio.host.server {
-                // A token the server minted for itself is shown where a
-                // chosen one would be typed: it is how a caller gets in.
-                Some(server) if server_prefs.token.is_empty() => server.token().into(),
-                _ => server_prefs.token.as_str().into(),
-            },
+            server_dynamic_port: self.live_server.is_some(),
+            server_host: server_host.as_str().into(),
+            server_port: self.server_draft.port(applied),
+            server_token: self.server_draft.token(applied).into(),
+            server_host_note: note_line(server_notes[0]).into(),
+            server_port_note: note_line(server_notes[1]).into(),
+            server_token_note: note_line(server_notes[2]).into(),
+            server_pending: self.server_draft.pending(applied),
+            server_can_apply: matches!(self.server_draft.plan(applied), Ok(Some(_))),
+            server_apply_error: self.server_apply_error.as_str().into(),
             server_status: self.server_status(studio).into(),
             server_state: match &studio.host.server {
                 Some(_) => 1,
                 None if !self.server_error.is_empty() => 2,
                 None => 0,
             },
-            server_local: is_loopback(&split_listen(&server_prefs.listen).0),
+            server_local: is_loopback(&server_host),
             disk: {
                 let on_disk: Vec<&ModelState> = installed(&self.transcribers)
                     .into_iter()

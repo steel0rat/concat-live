@@ -14,10 +14,11 @@
 
 use std::sync::Arc;
 
-use concat_project::Command;
-use concat_project::commands::{self, IdMint};
-use concat_project::model::{MediaKind, Project};
+use concat_doc::commands::{self, Command};
+use concat_doc::model::{Media, MediaKind, Model};
+use concat_doc::{Document, Origin, Tick};
 
+use crate::doc_view;
 use crate::studio::Studio;
 use crate::ui::SourcePreview;
 use slint::{ComponentHandle, SharedString};
@@ -41,32 +42,51 @@ pub struct Source {
     timer: slint::Timer,
 }
 
-/// The project as it is, with its active timeline holding only `media_id`
-/// from zero: what the source preview draws and plays.
-fn scratch(project: &Project, media_id: &str, duration: Option<f64>) -> Option<Project> {
-    let mut scratch = project.clone();
-    if let Some(duration) = duration {
-        scratch
-            .media
-            .iter_mut()
-            .find(|item| item.id == media_id)?
-            .duration = Some(duration);
+/// A document of its own: one timeline in the frame of the one showing in
+/// `doc`, `media` in its bin and one clip of it from zero, and how long that
+/// clip runs. What the source preview draws and plays; nothing of it
+/// reaches the project.
+fn scratch(doc: &Model, media: &Media) -> Option<(Document<Model>, f64)> {
+    fn run(scratch: &mut Document<Model>, command: Command) -> Option<commands::Applied> {
+        let outcome = commands::run(scratch, &command, Origin(0)).ok()?;
+        if let Some(commit) = outcome.commit {
+            *scratch = commit.into_document();
+        }
+        Some(outcome.applied)
     }
-    let timeline = scratch.active_mut();
-    timeline.clips.clear();
-    let track_id = timeline.tracks.first()?.id.clone();
-    commands::apply(
+    let mut scratch: Document<Model> = Document::new();
+    run(&mut scratch, Command::AddTimeline)?;
+    let sequence = doc_view::showing(&scratch)?;
+    if let Some(shown) = doc_view::sequence(doc) {
+        run(
+            &mut scratch,
+            Command::SetTimelineVideo {
+                sequence,
+                frame: shown.frame.clone(),
+            },
+        )?;
+    }
+    let added = run(
         &mut scratch,
-        &mut IdMint::default(),
+        Command::AddMedia {
+            media: media.clone(),
+        },
+    )?;
+    let media = added.created?.typed()?;
+    let lane = *doc_view::lanes(&scratch).first()?;
+    run(
+        &mut scratch,
         Command::AddClip {
-            media_id: media_id.to_owned(),
-            track_id,
-            start: 0.0,
+            media,
+            lane,
+            start: Tick::ZERO,
             ripple: false,
         },
-    )
-    .ok()?;
-    Some(scratch)
+    )?;
+    let duration = doc_view::items(&scratch)
+        .first()
+        .map_or(0.0, |(_, item)| doc_view::len_s(item));
+    Some((scratch, duration))
 }
 
 impl Studio {
@@ -92,7 +112,10 @@ impl Studio {
             }
             return;
         }
-        let Some(media) = self.project().media_by_id(media_id).cloned() else {
+        let Some(mut media) = doc_view::parse(media_id)
+            .and_then(|id| doc_view::media(self.committed(), id))
+            .cloned()
+        else {
             return;
         };
         let Some(project_dir) = self
@@ -102,27 +125,24 @@ impl Studio {
         else {
             return;
         };
-        let Some(scratch) = scratch(self.project(), media_id, duration) else {
+        if let Some(duration) = duration
+            .and_then(concat_doc::TickDur::from_display_seconds)
+            .and_then(|duration| duration.to_len())
+        {
+            media.length = Some(duration);
+        }
+        let Some((scratch, duration)) = scratch(self.committed(), &media) else {
             return;
         };
         // The timeline stops: the speakers and the monitor are the
         // source's now.
-        let clips = Arc::new(concat_export::flatten::flatten_timeline_in(
-            &scratch,
-            None,
-            Some(&project_dir),
-        ));
-        let duration = scratch
-            .active()
-            .clips
-            .first()
-            .map_or(0.0, |clip| clip.duration);
+        let clips = Arc::new(doc_view::flattened(&scratch, Some(&project_dir)));
         self.install_source(
             project_dir,
             Source {
                 media_id: media_id.to_owned(),
                 name: media.name.clone(),
-                kind: media.kind,
+                kind: media.kind.clone(),
                 row,
                 card: String::new(),
                 clips,
@@ -173,41 +193,17 @@ impl Studio {
         else {
             return;
         };
-        // The scratch project with the file in its bin, under an id no
-        // real item has, and the one clip cut from it.
-        let mut scratch = self.project().clone();
-        scratch.media.retain(|item| item.path != summary.path);
-        let mut mint = IdMint::default();
-        mint.adopt_project(&scratch);
-        let Ok(Some(media_id)) = commands::apply(
-            &mut scratch,
-            &mut mint,
-            Command::AddMedia {
-                item: summary.to_new_media(),
-            },
-        )
-        .map(|outcome| outcome.created_id) else {
+        let media = summary.to_new_media();
+        let Some((scratch, duration)) = self::scratch(self.committed(), &media) else {
             return;
         };
-        let Some(scratch) = self::scratch(&scratch, &media_id, None) else {
-            return;
-        };
-        let clips = Arc::new(concat_export::flatten::flatten_timeline_in(
-            &scratch,
-            None,
-            Some(&project_dir),
-        ));
-        let duration = scratch
-            .active()
-            .clips
-            .first()
-            .map_or(0.0, |clip| clip.duration);
+        let clips = Arc::new(doc_view::flattened(&scratch, Some(&project_dir)));
         self.install_source(
             project_dir,
             Source {
-                media_id,
+                media_id: String::new(),
                 name: name.to_owned(),
-                kind: summary.kind,
+                kind: media.kind.clone(),
                 row: -1,
                 card: card.to_owned(),
                 clips,
@@ -223,7 +219,7 @@ impl Studio {
     /// Lends the monitor a clip variant already trimmed to the comparison interval.
     pub(crate) fn preview_take(
         &mut self,
-        scratch: &Project,
+        scratch: &Model,
         name: &str,
         card: &str,
         at: f64,
@@ -236,28 +232,28 @@ impl Studio {
         else {
             return false;
         };
-        let Some(clip) = scratch.active().clips.first() else {
+        let Some((_, clip)) = doc_view::items(scratch).into_iter().next() else {
             return false;
         };
-        let Some(media) = scratch.media_by_id(&clip.media_id) else {
+        let concat_doc::model::Content::Media(cut) = &clip.content else {
             return false;
         };
-        let clips = Arc::new(concat_export::flatten::flatten_timeline_in(
-            scratch,
-            None,
-            Some(&project_dir),
-        ));
+        let Some(media) = doc_view::media(scratch, cut.media) else {
+            return false;
+        };
+        let duration = doc_view::len_s(clip);
+        let clips = Arc::new(doc_view::flattened(scratch, Some(&project_dir)));
         self.install_source(
             project_dir,
             Source {
-                media_id: media.id.clone(),
+                media_id: cut.media.to_string(),
                 name: name.to_owned(),
-                kind: media.kind,
+                kind: media.kind.clone(),
                 row: -1,
                 card: card.to_owned(),
                 clips,
-                duration: clip.duration,
-                time: at.clamp(0.0, clip.duration),
+                duration,
+                time: at.clamp(0.0, duration),
                 playing: false,
                 timer: slint::Timer::default(),
             },

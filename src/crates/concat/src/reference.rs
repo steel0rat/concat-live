@@ -4,11 +4,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use concat_core::time::FrameRate;
-use concat_export::{ClipKind, ExportClip};
-use concat_host::preview::{FrameSpec, Monitor};
-use concat_project::DocumentSettings;
-use concat_project::model::{ColorSpace, MediaKind, OPAQUE_BLACK};
+use concat_doc::model::{Color, ColorSpace as DocumentColorSpace, Frame};
+use concat_export::{ClipKind, ColorSpace, ExportClip};
+use concat_host::{
+    media::FileKind,
+    preview::{FrameSpec, Monitor},
+};
 use slint::ComponentHandle;
 
 use crate::host::{self, Shell};
@@ -37,7 +38,8 @@ pub(crate) struct ReferenceState {
 }
 
 struct ReferenceFile {
-    settings: DocumentSettings,
+    name: String,
+    settings: Frame,
     clips: Arc<Vec<ExportClip>>,
     duration: f64,
     rate: f64,
@@ -79,44 +81,27 @@ impl ReferenceFile {
             log::warn!("reference: probing video failed: {error}");
             ReferenceError::Open
         })?;
-        let Some(video) = summary
-            .video
-            .as_ref()
-            .filter(|_| summary.kind == MediaKind::Video)
-        else {
+        if summary.kind != FileKind::Video || summary.video.is_none() {
             return Err(ReferenceError::VideoRequired);
-        };
+        }
         let duration = summary
             .duration
             .filter(|duration| duration.is_finite() && *duration > 0.0)
             .ok_or(ReferenceError::DurationUnavailable)?;
-        let (n, d) = video
-            .frame_rate_fraction
-            .split_once('/')
-            .ok_or(ReferenceError::Open)?;
-        let (num, den) = n
-            .parse()
-            .ok()
-            .zip(d.parse().ok())
-            .ok_or(ReferenceError::Open)?;
-        let rate = FrameRate::checked(num, den).ok_or(ReferenceError::Open)?;
-        let name = Path::new(path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(path)
-            .to_owned();
-        let settings = DocumentSettings {
-            name,
-            width: video.width,
-            height: video.height,
-            rate_num: rate.fps().numerator(),
-            rate_den: rate.fps().denominator(),
-            canvas: OPAQUE_BLACK,
+        let media = summary.to_new_media();
+        let rate = media.rate.ok_or(ReferenceError::Open)?;
+        let size = media.size.ok_or(ReferenceError::Open)?;
+        let settings = Frame {
+            width: size.width,
+            height: size.height,
+            rate,
+            canvas: Color::BLACK,
+            color: DocumentColorSpace::Sdr,
         };
         let clip = ExportClip {
-            path: summary.path,
-            media_width: Some(video.width),
-            media_height: Some(video.height),
+            path: media.path,
+            media_width: Some(size.width.get()),
+            media_height: Some(size.height.get()),
             media_duration: Some(duration),
             has_audio: Some(false),
             muted: true,
@@ -124,11 +109,12 @@ impl ReferenceFile {
             ..ExportClip::blank(ClipKind::Video, 0.0, duration, 0)
         };
         Ok(Self {
+            name: media.name,
             settings,
             clips: Arc::new(vec![clip]),
             duration,
-            rate: rate.fps().as_f64(),
-            size: preview_size(video.width, video.height),
+            rate: rate.display_per_second(),
+            size: preview_size(size.width.get(), size.height.get()),
         })
     }
 }
@@ -248,7 +234,9 @@ pub(crate) fn request(studio: &mut Studio) {
     let visible = !studio.on_start && studio.dock.contains(PaneKind::Reference);
     let time = studio.preview_time();
     let source_preview = studio.source.is_some();
-    let color = studio.timeline().video.color_space;
+    let color = studio.session.as_ref().map_or(ColorSpace::Sdr, |session| {
+        ColorSpace::of(&session.frame().color)
+    });
     let reference = &mut studio.reference;
     let Some(file) = reference.file.as_ref() else {
         return;
@@ -272,6 +260,7 @@ pub(crate) fn request(studio: &mut Studio) {
     let clips = Arc::clone(&file.clips);
     let settings = file.settings.clone();
     let (width, height) = file.size;
+    let canvas = settings.canvas;
     let spec = FrameSpec {
         time: key.index as f64 / file.rate,
         width,
@@ -279,7 +268,7 @@ pub(crate) fn request(studio: &mut Studio) {
         moving: studio.playing,
         proxy: false,
         color_space: key.color,
-        canvas: OPAQUE_BLACK,
+        canvas: [canvas.r, canvas.g, canvas.b, canvas.a],
         nearest: false,
     };
     host::spawn_in_project_publishing(
@@ -357,7 +346,7 @@ pub(crate) fn publish(studio: &Studio, app: &App) {
     panel.set_frame(reference.frame.clone());
     panel.set_frame_ready(reference.completed.is_some() && !reference.decode_failed);
     if let Some(file) = reference.file.as_ref() {
-        panel.set_file_name(file.settings.name.as_str().into());
+        panel.set_file_name(file.name.as_str().into());
         panel.set_duration(file.duration as f32);
         panel.set_rate(file.rate as f32);
     }

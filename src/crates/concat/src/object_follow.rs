@@ -5,16 +5,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use concat_doc::{
+    commands::{Command, KeyProperty},
+    model::{Ease, Frame, Item, ItemId, Media, MediaId, SequenceId},
+};
 use concat_export::ExportClip;
 use concat_host::object_follow::{
     self, FollowError, FollowRequest, FollowResult, FollowSample, ObjectOffset, ObjectRegion,
 };
-use concat_project::model::{
-    Clip, ClipKind, KeyEase, KeyProperty, MediaItem, Timeline, VideoSettings,
-};
-use concat_project::{Command, DocumentSettings};
 use slint::ComponentHandle;
 
+use crate::doc_view::{self, Kind};
 use crate::format::frames_timecode;
 use crate::host::{self, project_epoch};
 use crate::i18n::{t, tf};
@@ -49,64 +50,74 @@ impl Drop for ObjectFollowState {
 }
 
 struct Target {
-    timeline: String,
-    video: VideoSettings,
-    graphic: Arc<Clip>,
-    subject: Arc<Clip>,
-    media: MediaItem,
+    sequence: SequenceId,
+    video: Frame,
+    graphic: (ItemId, Arc<Item>),
+    subject: (ItemId, Arc<Item>),
+    media: (MediaId, Arc<Media>),
     scene: Arc<Vec<ExportClip>>,
     start: f64,
     end: f64,
 }
 
-fn track_order(timeline: &Timeline, track_id: &str) -> Option<usize> {
-    timeline
-        .tracks
-        .iter()
-        .position(|track| track.id == track_id)
+struct Selection<'a> {
+    sequence: SequenceId,
+    graphic: (ItemId, &'a Arc<Item>),
+    subject: (ItemId, &'a Arc<Item>),
+    media: (MediaId, &'a Arc<Media>),
 }
 
-fn available(studio: &Studio) -> Option<(&Arc<Clip>, &Arc<Clip>, &MediaItem)> {
-    let _session = studio.session.as_ref()?;
+fn available(studio: &Studio) -> Option<Selection<'_>> {
+    studio.session.as_ref()?;
     if studio.voiceover.recording() {
         return None;
     }
     let [selected] = studio.selection.as_slice() else {
         return None;
     };
-    let timeline = studio.timeline();
-    let time = f64::from(studio.playhead);
-    let visible_at = |clip: &Clip| {
-        clip.start <= time
-            && time < clip.start + clip.duration
-            && timeline
-                .track(&clip.track_id)
-                .is_some_and(|track| track.visible)
-    };
-    let graphic = timeline.clips.iter().find(|clip| {
-        clip.id == *selected
-            && matches!(
-                clip.kind,
-                ClipKind::Text | ClipKind::Shape | ClipKind::Image
-            )
-            && visible_at(clip)
-            && !studio.locked(&clip.track_id)
-    })?;
-    let above = track_order(timeline, &graphic.track_id)?;
-    let (subject, media, _) = timeline
-        .clips
-        .iter()
-        .filter_map(|clip| {
-            if clip.kind != ClipKind::Video || !visible_at(clip) {
+    let doc = studio.doc();
+    let sequence = doc_view::showing(doc)?;
+    let time = doc_view::tick(f64::from(studio.playhead));
+    let graphic_id = doc_view::parse(selected)?;
+    let graphic = doc.items.get(graphic_id)?;
+    let lane = doc_view::lane(doc, graphic.lane)?;
+    if lane.sequence != sequence
+        || !lane.visible
+        || studio.lane_locked(graphic.lane)
+        || !matches!(
+            doc_view::kind(doc, graphic),
+            Kind::Text | Kind::Shape | Kind::Image
+        )
+        || time < graphic.start
+        || time >= doc_view::end(graphic)
+    {
+        return None;
+    }
+    let (subject, media) = doc
+        .lanes
+        .index()
+        .of(sequence)
+        .filter(|(id, order)| {
+            *order > &lane.order && doc_view::lane(doc, *id).is_some_and(|lane| lane.visible)
+        })
+        .flat_map(|(id, _)| doc.items.index().on_lane(id))
+        .filter(|(_, start, end)| *start <= time && time < *end)
+        .find_map(|(id, _, _)| {
+            let item = doc.items.get(id)?;
+            if doc_view::kind(doc, item) != Kind::Video {
                 return None;
             }
-            let track = track_order(timeline, &clip.track_id)?;
-            let media = studio.project().media_by_id(&clip.media_id)?;
-            (track > above && !media.placeholder && !media.path.is_empty())
-                .then_some((clip, media, track))
-        })
-        .min_by_key(|(_, _, track)| *track)?;
-    Some((graphic, subject, media))
+            let media_id = doc_view::media_id(item)?;
+            let media = doc.media.get(media_id)?;
+            (!media.placeholder && !media.path.is_empty())
+                .then_some(((id, item), (media_id, media)))
+        })?;
+    Some(Selection {
+        sequence,
+        graphic: (graphic_id, graphic),
+        subject,
+        media,
+    })
 }
 
 impl Target {
@@ -117,71 +128,64 @@ impl Target {
     }
 
     fn still_matches(&self, studio: &Studio) -> bool {
-        let timeline = studio.timeline();
-        if timeline.id != self.timeline
-            || timeline.video != self.video
-            || studio.locked(&self.graphic.track_id)
-            || timeline.clip(&self.graphic.id) != Some(self.graphic.as_ref())
-            || timeline.clip(&self.subject.id) != Some(self.subject.as_ref())
-            || studio.project().media_by_id(&self.media.id) != Some(&self.media)
+        let doc = studio.doc();
+        let Some(sequence) = doc_view::sequence(doc) else {
+            return false;
+        };
+        if doc_view::showing(doc) != Some(self.sequence)
+            || sequence.frame != self.video
+            || studio.lane_locked(self.graphic.1.lane)
+            || doc.items.get(self.graphic.0) != Some(&self.graphic.1)
+            || doc.items.get(self.subject.0) != Some(&self.subject.1)
+            || doc.media.get(self.media.0) != Some(&self.media.1)
         {
             return false;
         }
-        let visible = |id: &str| timeline.track(id).is_some_and(|track| track.visible);
-        visible(&self.graphic.track_id)
-            && visible(&self.subject.track_id)
-            && track_order(timeline, &self.graphic.track_id)
-                .zip(track_order(timeline, &self.subject.track_id))
-                .is_some_and(|(graphic, subject)| graphic < subject)
+        doc_view::lane(doc, self.graphic.1.lane)
+            .zip(doc_view::lane(doc, self.subject.1.lane))
+            .is_some_and(|(graphic, subject)| {
+                graphic.visible && subject.visible && graphic.order < subject.order
+            })
     }
 }
 
-fn isolated_scene(studio: &Studio, subject: &Clip) -> Option<Arc<Vec<ExportClip>>> {
-    let session = studio.session.as_ref()?;
-    let mut isolated = studio.project().clone();
-    isolated
-        .active_mut()
-        .clips
-        .retain(|clip| clip.id == subject.id);
-    let scene = concat_export::flatten::flatten_timeline_in(
-        &isolated,
-        None,
-        Some(Path::new(session.path())),
-    );
-    (!scene.is_empty()).then(|| Arc::new(scene))
-}
-
-pub(crate) fn selecting_preview(
-    studio: &Studio,
-) -> Option<(Arc<Vec<ExportClip>>, DocumentSettings)> {
+pub(crate) fn selecting_preview(studio: &Studio) -> Option<(Arc<Vec<ExportClip>>, Frame)> {
     let target = studio.object_follow.selecting.as_ref()?;
-    let session = studio.session.as_ref()?;
     target
         .at_anchor(studio)
-        .then(|| (Arc::clone(&target.scene), session.settings()))
+        .then(|| (Arc::clone(&target.scene), target.video.clone()))
 }
 
 pub(crate) fn begin(studio: &mut Studio) {
     if studio.object_follow.job.is_some() || studio.object_follow.selecting.is_some() {
         return;
     }
-    let Some((graphic, subject, media)) = available(studio) else {
+    let Some(selection) = available(studio) else {
         studio.notify(&t("objectFollow.chooseClips"), true);
         return;
     };
-    let Some(scene) = isolated_scene(studio, subject) else {
-        studio.notify(&t("objectFollow.chooseClips"), true);
+    let Some(session) = studio.session.as_ref() else {
         return;
     };
+    let scene = concat_export::flatten::clips_of(
+        studio.doc(),
+        selection.sequence,
+        Some(&[selection.subject.0]),
+        Some(Path::new(session.path())),
+    );
+    if scene.is_empty() {
+        studio.notify(&t("objectFollow.chooseClips"), true);
+        return;
+    }
     let target = Target {
-        timeline: studio.timeline().id.clone(),
-        video: studio.timeline().video,
-        graphic: Arc::clone(graphic),
-        subject: Arc::clone(subject),
-        media: media.clone(),
-        scene,
+        sequence: selection.sequence,
+        video: session.frame(),
+        graphic: (selection.graphic.0, Arc::clone(selection.graphic.1)),
+        subject: (selection.subject.0, Arc::clone(selection.subject.1)),
+        media: (selection.media.0, Arc::clone(selection.media.1)),
+        scene: Arc::new(scene),
         start: f64::from(studio.playhead),
-        end: (graphic.start + graphic.duration).min(subject.start + subject.duration),
+        end: doc_view::end_s(selection.graphic.1).min(doc_view::end_s(selection.subject.1)),
     };
     studio.stop_glide();
     studio.pause();
@@ -215,7 +219,7 @@ pub(crate) fn choose_region(studio: &mut Studio, x1: f32, y1: f32, x2: f32, y2: 
     }
     let request = FollowRequest {
         clip: target.scene[0].clone(),
-        video: target.video,
+        video: target.video.clone(),
         region,
         start: target.start,
         end: target.end,
@@ -270,8 +274,8 @@ fn finish(studio: &mut Studio, target: Target, result: Result<FollowResult, Foll
     }
     let lost = result
         .lost_at
-        .map(|time| frames_timecode(time as f32, target.video.rate() as f32));
-    let commands = offset_keys(&target.graphic, &result.samples);
+        .map(|time| frames_timecode(time as f32, target.video.rate.display_per_second() as f32));
+    let commands = offset_keys(target.graphic.0, &target.graphic.1, &result.samples);
     if commands.is_empty() {
         let message = lost.as_ref().map_or_else(
             || t("objectFollow.noInterval"),
@@ -291,44 +295,52 @@ fn finish(studio: &mut Studio, target: Target, result: Result<FollowResult, Foll
     studio.notify(&message, false);
 }
 
-fn offset_keys(clip: &Clip, samples: &[FollowSample]) -> Vec<Command> {
-    if samples.len() < 2 || clip.duration <= 0.0 {
+fn offset_keys(id: ItemId, graphic: &Item, samples: &[FollowSample]) -> Vec<Command> {
+    if samples.len() < 2 {
         return Vec::new();
     }
-    let first = samples[0].time;
-    let last = samples[samples.len() - 1].time;
-    let local = |seconds: f64| ((seconds - clip.start) / clip.duration).clamp(0.0, 1.0);
+    let content_at =
+        |sample: &FollowSample| doc_view::content_at(graphic, doc_view::tick(sample.time));
+    let first = content_at(&samples[0]);
+    let last = content_at(&samples[samples.len() - 1]);
+    let in_range = |at| first <= at && at <= last;
     let mut commands = Vec::new();
-    for property in [KeyProperty::OffsetX, KeyProperty::OffsetY] {
+    for (property, number) in [
+        (KeyProperty::OffsetX, &graphic.picture.offset_x),
+        (KeyProperty::OffsetY, &graphic.picture.offset_y),
+    ] {
         let mut moments: Vec<_> = samples
             .iter()
-            .map(|sample| sample.time)
+            .filter_map(|sample| {
+                let at = content_at(sample);
+                let at = doc_view::key_near(&number.keys, at).map_or(at, |key| key.at);
+                in_range(at).then_some(at)
+            })
             .chain(
-                clip.keys
+                number
+                    .keys
                     .iter()
-                    .filter(|key| key.property == property)
-                    .map(|key| clip.start + key.at * clip.duration)
-                    .filter(|seconds| first <= *seconds && *seconds <= last),
+                    .map(|key| key.at)
+                    .filter(|at| in_range(*at)),
             )
             .collect();
-        moments.sort_by(f64::total_cmp);
+        moments.sort_unstable();
         moments.dedup();
-        for seconds in moments {
+        for at in moments {
+            let seconds = doc_view::secs(doc_view::timeline_at(graphic, at));
             let offset = offset_at(samples, seconds);
             let delta = if property == KeyProperty::OffsetX {
                 offset.x
             } else {
                 offset.y
             };
-            let at = local(seconds);
-            let ease = clip
-                .key_at(property, at)
-                .map_or(KeyEase::LINEAR, |index| clip.keys[index].ease);
+            let ease =
+                doc_view::key_near(&number.keys, at).map_or(Ease::LINEAR, |key| key.ease.clone());
             commands.push(Command::SetClipKey {
-                clip_id: clip.id.clone(),
+                item: id,
                 property,
                 at,
-                value: clip.value_at(property, at) + delta,
+                value: doc_view::value_at(number, at) + delta,
                 ease,
             });
         }
@@ -359,44 +371,63 @@ pub(crate) fn publish(studio: &Studio, app: &App) {
 
 #[cfg(test)]
 mod tests {
-    use concat_project::Editor;
+    use concat_host::session::{ProjectSettings, Session};
 
     use super::*;
 
     #[test]
     fn applies_both_axes_to_an_existing_graphic_and_undoes_them_in_one_step() {
-        let mut editor = Editor::with_video(VideoSettings::default());
+        let folder =
+            std::env::temp_dir().join(format!("concat-object-follow-{}", std::process::id()));
+        let mut editor = Session::open(
+            folder.to_str().unwrap(),
+            ProjectSettings {
+                name: "Tracking".into(),
+                frame: Frame::hd(),
+            },
+        )
+        .unwrap();
         let id = editor
-            .apply(Command::AddShapeClip {
-                track_id: Some("T1".into()),
+            .apply(&Command::AddShapeClip {
+                lane: None,
                 above: false,
-                start: 1.0,
-                duration: Some(4.0),
+                start: doc_view::tick(1.0),
+                len: Some(doc_view::len(4.0)),
                 style: None,
                 name: "Label".into(),
             })
             .unwrap()
-            .created_id
+            .applied
+            .created
+            .unwrap()
+            .typed::<ItemId>()
             .unwrap();
+        let before = editor.document();
+        let graphic = before.items.get(id).unwrap();
+        let midway = doc_view::at_share(graphic, 0.5);
+        let quarter = doc_view::at_share(graphic, 0.25);
+        let three_quarters = doc_view::at_share(graphic, 0.75);
+        let manual_ease = doc_view::ease_of([0.42, 0.0, 0.58, 1.0]);
         editor
-            .apply(Command::SetClipKey {
-                clip_id: id.clone(),
+            .apply(&Command::SetClipKey {
+                item: id,
                 property: KeyProperty::OffsetX,
-                at: 0.5,
+                at: midway,
                 value: 0.2,
-                ease: KeyEase::IN_OUT,
+                ease: manual_ease.clone(),
             })
             .unwrap();
         editor
-            .apply(Command::SetClipKey {
-                clip_id: id.clone(),
+            .apply(&Command::SetClipKey {
+                item: id,
                 property: KeyProperty::Scale,
-                at: 0.25,
+                at: quarter,
                 value: 1.1,
-                ease: KeyEase::LINEAR,
+                ease: Ease::LINEAR,
             })
             .unwrap();
-        let before = editor.project().active().clip(&id).unwrap().clone();
+        let before = editor.document();
+        let original = before.items.get(id).unwrap();
         let path = [
             FollowSample {
                 time: 2.0,
@@ -408,17 +439,18 @@ mod tests {
             },
         ];
         editor
-            .apply(Command::Batch {
-                commands: offset_keys(&before, &path),
+            .apply(&Command::Batch {
+                commands: offset_keys(id, original, &path),
             })
             .unwrap();
-        let graphic = editor.project().active().clip(&id).unwrap();
-        assert!((graphic.value_at(KeyProperty::OffsetX, 0.5) - 0.15).abs() < 1e-9);
-        assert!((graphic.value_at(KeyProperty::OffsetY, 0.75) - 0.04).abs() < 1e-9);
-        let manual = graphic.key_at(KeyProperty::OffsetX, 0.5).unwrap();
-        assert_eq!(graphic.keys[manual].ease, KeyEase::IN_OUT);
-        assert_eq!(graphic.value_at(KeyProperty::Scale, 0.25), 1.1);
-        assert!(editor.undo());
-        assert_eq!(editor.project().active().clip(&id), Some(&before));
+        let after = editor.document();
+        let picture = &after.items.get(id).unwrap().picture;
+        assert!((doc_view::value_at(&picture.offset_x, midway) - 0.15).abs() < 1e-9);
+        assert!((doc_view::value_at(&picture.offset_y, three_quarters) - 0.04).abs() < 1e-9);
+        let manual = doc_view::key_near(&picture.offset_x.keys, midway).unwrap();
+        assert_eq!(manual.ease, manual_ease);
+        assert_eq!(doc_view::value_at(&picture.scale, quarter), 1.1);
+        editor.undo().unwrap();
+        assert_eq!(editor.document().items.get(id), Some(original));
     }
 }

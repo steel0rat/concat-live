@@ -32,6 +32,27 @@ pub(super) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
         .map_err(|error| format!("Could not save {}: {error}", path.display()))
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn save_clipboard_photo(
+    folder: &Path,
+    bytes: &[u8],
+    extension: &str,
+) -> io::Result<std::path::PathBuf> {
+    static NEXT_PHOTO: AtomicU64 = AtomicU64::new(0);
+    let nonce = NEXT_PHOTO.fetch_add(1, Ordering::Relaxed);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!(
+        "clipboard-photo-{time:x}-{}-{nonce}.{extension}",
+        std::process::id()
+    );
+    let path = folder.join(name);
+    replace_private(&path, bytes)?;
+    path.canonicalize()
+}
+
 fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
     let parent = path

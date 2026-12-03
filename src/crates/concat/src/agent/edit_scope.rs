@@ -7,13 +7,15 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use concat_host::session::EditorView;
-use concat_project::Command;
+use concat_api::EditorView;
+use concat_doc::commands::Command;
+use concat_doc::model::{Model as Doc, SequenceId};
 use serde_json::json;
 use slint::{ComponentHandle, Model, VecModel};
 
 use super::edit_bounds::{EditBounds, ScopeViolation};
 use super::{AgentPane, agent_client_prefix};
+use crate::doc_view;
 use crate::format::frames_timecode;
 use crate::host::{self, Shell};
 use crate::i18n::{t, tf};
@@ -93,13 +95,11 @@ impl LiveEditScope {
     fn matches(&self, studio: &Studio) -> bool {
         host::project_epoch() == self.epoch
             && studio.session.as_ref().is_some_and(|session| {
-                let timeline = session.project().active();
-                timeline.id == self.bounds.timeline
-                    && self
-                        .bounds
-                        .tracks
-                        .iter()
-                        .all(|id| timeline.track(id).is_some())
+                let document = session.document();
+                session.showing().is_some_and(|sequence| {
+                    doc_view::parse(&self.bounds.timeline) == Some(sequence)
+                        && tracks_on(&document, sequence, &self.bounds.tracks)
+                })
             })
     }
 
@@ -167,16 +167,24 @@ impl ScopeDraft {
             && studio
                 .session
                 .as_ref()
-                .is_some_and(|session| session.project().active_timeline_id == self.timeline)
+                .and_then(|session| session.showing())
+                .is_some_and(|sequence| doc_view::parse(&self.timeline) == Some(sequence))
     }
 
     fn tracks_available(&self, studio: &Studio) -> bool {
+        let document = studio.committed();
         !self.tracks.is_empty()
-            && self
-                .tracks
-                .iter()
-                .all(|id| studio.timeline().track(id).is_some())
+            && doc_view::showing(document)
+                .is_some_and(|sequence| tracks_on(document, sequence, &self.tracks))
     }
+}
+
+fn tracks_on(doc: &Doc, sequence: SequenceId, tracks: &BTreeSet<String>) -> bool {
+    tracks.iter().all(|id| {
+        doc_view::parse(id)
+            .and_then(|lane| doc_view::lane(doc, lane))
+            .is_some_and(|lane| lane.sequence == sequence)
+    })
 }
 
 fn time_label([start, end]: [f64; 2], rate: f32) -> String {
@@ -266,15 +274,16 @@ impl AgentPane {
                 && draft.tracks_available(studio)
                 && (!draft.limit_range || range.is_some()),
         );
-        let rows: Vec<_> = studio
-            .timeline()
-            .tracks
-            .iter()
+        let rows: Vec<_> = doc_view::lanes(studio.committed())
+            .into_iter()
             .rev()
-            .map(|track| AgentEditTrackData {
-                id: track.id.as_str().into(),
-                label: tf("studio.track", &[&track.id]).into(),
-                selected: draft.tracks.contains(&track.id),
+            .map(|track| {
+                let id = track.to_string();
+                AgentEditTrackData {
+                    id: id.as_str().into(),
+                    label: tf("studio.track", &[&id]).into(),
+                    selected: draft.tracks.contains(&id),
+                }
             })
             .collect();
         if scope.rows.row_count() != rows.len()
@@ -333,9 +342,11 @@ impl AgentPane {
         }
         Shell::with(|shell, _| {
             if let Ok(studio) = shell.studio.try_borrow()
-                && let Some(session) = &studio.session
+                && let Some(timeline) = studio
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.showing())
             {
-                let timeline = session.project().active();
                 let saved = self
                     .edit_scope
                     .saved
@@ -346,15 +357,15 @@ impl AgentPane {
                         studio
                             .selection
                             .iter()
-                            .filter_map(|id| timeline.clip(id))
-                            .map(|clip| clip.track_id.clone())
+                            .filter_map(|id| doc_view::item_by(studio.committed(), id))
+                            .map(|clip| clip.lane.to_string())
                             .collect()
                     },
                     |saved| saved.bounds.tracks.clone(),
                 );
                 self.edit_scope.draft = Some(ScopeDraft {
                     epoch: host::project_epoch(),
-                    timeline: timeline.id.clone(),
+                    timeline: timeline.to_string(),
                     tracks,
                     limit_range: saved.map_or_else(
                         || self.scope_range(&studio).is_some(),

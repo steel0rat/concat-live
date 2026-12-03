@@ -89,6 +89,7 @@ pub(super) struct HistoryMessage {
     pub id: String,
     pub role: String,
     pub text: String,
+    pub photos: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -178,6 +179,13 @@ struct Approval {
     permissions: Option<Value>,
 }
 
+struct QueuedTurn {
+    text: String,
+    id: String,
+    detail: String,
+    photos: Vec<PathBuf>,
+}
+
 pub(super) struct Protocol {
     context: Context,
     resume: Option<String>,
@@ -188,7 +196,7 @@ pub(super) struct Protocol {
     thread: Option<String>,
     turn: Option<String>,
     completed: HashSet<String>,
-    queued: Option<(String, String, String)>,
+    queued: Option<QueuedTurn>,
     pub(super) selection: ModelSelection,
     unacknowledged_user: Option<String>,
     active: bool,
@@ -480,7 +488,7 @@ impl Protocol {
 
     #[cfg(test)]
     pub fn submit(&mut self, text: String, id: String) -> Result<Vec<Effect>, String> {
-        self.submit_with_detail(text, id, String::new())
+        self.submit_with_detail(text, id, String::new(), Vec::new())
     }
 
     pub fn submit_with_detail(
@@ -488,6 +496,7 @@ impl Protocol {
         text: String,
         id: String,
         detail: String,
+        photos: Vec<PathBuf>,
     ) -> Result<Vec<Effect>, String> {
         if !self.connected() && self.restore_history {
             return Err("Wait for the last chat to reopen before sending.".into());
@@ -498,7 +507,12 @@ impl Protocol {
         if self.context.path.to_str().is_none() {
             return Err("The working folder path is not valid UTF-8".into());
         }
-        self.queued = Some((text, id, detail));
+        self.queued = Some(QueuedTurn {
+            text,
+            id,
+            detail,
+            photos,
+        });
         self.interrupt_requested = false;
         Ok(self.begin_turn())
     }
@@ -565,19 +579,35 @@ impl Protocol {
             return self
                 .fail_queued("Codex lost the conversation before the request was sent".into());
         };
-        let Some((text, id, detail)) = self.queued.take() else {
+        let Some(QueuedTurn {
+            text,
+            id,
+            detail,
+            photos,
+        }) = self.queued.take()
+        else {
             return Vec::new();
         };
         self.unacknowledged_user = Some(id.clone());
         self.active = true;
+        let mut input = Vec::new();
+        if !text.trim().is_empty() {
+            input.push(json!({"type": "text", "text": text}));
+        }
+        input.extend(
+            photos
+                .into_iter()
+                .map(|path| json!({"type": "localImage", "path": path})),
+        );
+        input.push(json!({
+            "type": "text",
+            "text": format!("{APPLICATION_CONTEXT}{}. {}{detail}", self.context.path.display(), self.context_note()),
+        }));
+        input.push(skill);
         let mut params = json!({
             "threadId": thread,
             "clientUserMessageId": id,
-            "input": [
-                {"type": "text", "text": text},
-                {"type": "text", "text": format!("{APPLICATION_CONTEXT}{}. {}{detail}", self.context.path.display(), self.context_note())},
-                skill
-            ]
+            "input": input
         });
         if let Some(model) = &self.selection.model {
             params["model"] = json!(model);
@@ -1071,11 +1101,23 @@ fn history_page(result: &Value, previous_cursor: Option<&str>) -> Option<History
         .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
         .filter_map(|item| {
             let id = required(item, "id").ok()?.to_owned();
+            let mut photos = Vec::new();
             let (role, text) = match string(item, "type") {
-                "userMessage" => (
-                    "You".to_owned(),
-                    item["content"]
-                        .as_array()?
+                "userMessage" => {
+                    let content = item["content"].as_array()?;
+                    photos.extend(
+                        content
+                            .iter()
+                            .filter_map(|part| {
+                                if string(part, "type") != "localImage" {
+                                    return None;
+                                }
+                                let path = PathBuf::from(string(part, "path"));
+                                path.is_absolute().then_some(path)
+                            })
+                            .take(super::MAX_ATTACHMENTS),
+                    );
+                    let text = content
                         .iter()
                         .enumerate()
                         .filter_map(|(index, part)| {
@@ -1085,12 +1127,18 @@ fn history_page(result: &Value, previous_cursor: Option<&str>) -> Option<History
                             .then_some(text)
                         })
                         .collect::<Vec<_>>()
-                        .join("\\n\\n"),
-                ),
+                        .join("\\n\\n");
+                    ("You".to_owned(), text)
+                }
                 "agentMessage" | "plan" => item_text(item),
                 _ => return None,
             };
-            (!text.is_empty()).then_some(HistoryMessage { id, role, text })
+            (!text.is_empty() || !photos.is_empty()).then_some(HistoryMessage {
+                id,
+                role,
+                text,
+                photos,
+            })
         })
         .collect();
     Some(HistoryPage {
@@ -1671,6 +1719,45 @@ mod tests {
     fn submit_turn(protocol: &mut Protocol, text: &str, id: &str) -> Value {
         let effects = protocol.submit(text.into(), id.into()).expect("submit");
         refreshed_turn(protocol, &effects)
+    }
+
+    #[test]
+    fn pasted_photos_reach_codex_and_restore_with_or_without_a_caption() {
+        let photo = PathBuf::from("/tmp/Черновики/Фото 1.png");
+        for text in ["Ориентируйся на этот кадр", ""] {
+            let mut p = protocol();
+            ready(&mut p);
+            let effects = p
+                .submit_with_detail(
+                    text.into(),
+                    "user".into(),
+                    String::new(),
+                    vec![photo.clone()],
+                )
+                .expect("submit");
+            let turn = refreshed_turn(&mut p, &effects);
+            let input = &turn["params"]["input"];
+            let image_index = usize::from(!text.is_empty());
+            if !text.is_empty() {
+                assert_eq!(input[0], json!({"type": "text", "text": text}));
+            }
+            assert_eq!(
+                input[image_index],
+                json!({"type": "localImage", "path": photo})
+            );
+            assert_eq!(input[image_index + 2]["name"], DEFAULT_SKILL);
+
+            let page = history_page(
+                &json!({"data": [{"items": [{
+                    "type": "userMessage", "id": "user", "content": input
+                }]}]}),
+                None,
+            )
+            .expect("transcript");
+            assert_eq!(page.messages.len(), 1);
+            assert_eq!(page.messages[0].text, text);
+            assert_eq!(page.messages[0].photos.as_slice(), [photo.as_path()]);
+        }
     }
 
     #[test]

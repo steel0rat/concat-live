@@ -4,13 +4,15 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-use concat_project::Command;
-use concat_project::model::Timeline;
-use concat_project::sections::{
+use concat_doc::Tick;
+use concat_doc::commands::Command;
+use concat_doc::model::{Model, Sequence, SequenceId};
+use concat_doc::sections::{
     ChapterError, Section, SectionAnchor, SectionTiming, publication_chapters,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
+use crate::doc_view;
 use crate::format::{frames_timecode, running_time};
 use crate::host::{self, Shell};
 use crate::i18n::{t, tf};
@@ -18,16 +20,16 @@ use crate::studio::Studio;
 use crate::ui::{App, SectionPlanning, SectionRowData};
 
 thread_local! {
-    static TIMELINE: RefCell<Option<(u64, String)>> = const { RefCell::new(None) };
+    static TIMELINE: RefCell<Option<(u64, SequenceId)>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn bind(app: &App) {
     let ui = app.global::<SectionPlanning>();
     ui.on_toggle(|| {
         handle(|studio, ui| {
-            if let Some(timeline) = active(studio) {
+            if let Some((id, _)) = active(studio) {
                 TIMELINE.with_borrow_mut(|previous| {
-                    *previous = Some((host::project_epoch(), timeline.id.clone()));
+                    *previous = Some((host::project_epoch(), id));
                 });
             }
             ui.set_open(!ui.get_open() && studio.session.is_some());
@@ -44,10 +46,11 @@ pub(crate) fn bind(app: &App) {
     ui.on_select(|id| handle(|studio, ui| select(studio, ui, id)));
     ui.on_jump(|id| {
         handle(|studio, ui| {
-            if let Some(timeline) = active(studio)
-                && let Some(row) = SectionTiming::on_timeline(&timeline.sections, timeline)
-                    .into_iter()
-                    .find(|row| row.section.id as i32 == id)
+            if let Some((sequence, timeline)) = active(studio)
+                && let Some(row) =
+                    SectionTiming::on_timeline(&timeline.sections, studio.doc(), sequence)
+                        .into_iter()
+                        .find(|row| row.section.id as i32 == id)
             {
                 studio.seek(row.start as f32);
                 ui.set_error(SharedString::default());
@@ -77,8 +80,11 @@ fn clear_form(ui: &SectionPlanning<'_>) {
     ui.set_error(SharedString::default());
 }
 
-fn active(studio: &Studio) -> Option<&Timeline> {
-    Some(studio.session.as_ref()?.project().active())
+fn active(studio: &Studio) -> Option<(SequenceId, &Sequence)> {
+    studio.session.as_ref()?;
+    let doc = studio.doc();
+    let id = doc_view::showing(doc)?;
+    Some((id, doc.sequences.get(id)?))
 }
 
 pub(crate) fn publish(studio: &Studio, app: &App) {
@@ -88,7 +94,7 @@ pub(crate) fn publish(studio: &Studio, app: &App) {
     if !ui.get_open() {
         return;
     }
-    let Some(timeline) = timeline else {
+    let Some((sequence, timeline)) = timeline else {
         clear_form(&ui);
         ui.set_open(false);
         return;
@@ -99,15 +105,17 @@ pub(crate) fn publish(studio: &Studio, app: &App) {
             if *previous_epoch != epoch {
                 ui.set_open(false);
             }
-            if *previous_epoch != epoch || *previous_timeline != timeline.id {
+            if *previous_epoch != epoch || *previous_timeline != sequence {
                 clear_form(&ui);
             }
         }
-        *previous = Some((epoch, timeline.id.clone()));
+        *previous = Some((epoch, sequence));
     });
     ui.set_timeline(crate::i18n::timeline_label(&timeline.name).into());
     publish_cursor(studio, app);
-    ui.set_can_follow(matches!(studio.selection.as_slice(), [id] if timeline.clip(id).is_some()));
+    let doc = studio.doc();
+    ui.set_can_follow(matches!(studio.selection.as_slice(), [id]
+        if studio.clip(id).is_some_and(|item| doc_view::sequence_of(doc, item) == Some(sequence))));
     if ui.get_editing_id() != 0
         && !timeline
             .sections
@@ -116,7 +124,7 @@ pub(crate) fn publish(studio: &Studio, app: &App) {
     {
         clear_form(&ui);
     }
-    let rows = SectionTiming::on_timeline(&timeline.sections, timeline);
+    let rows = SectionTiming::on_timeline(&timeline.sections, doc, sequence);
     ui.set_rows(ModelRc::new(VecModel::from(
         rows.iter()
             .map(|row| {
@@ -166,7 +174,7 @@ fn decimal(seconds: f64, with_sign: bool) -> String {
 }
 
 fn select(studio: &Studio, ui: &SectionPlanning<'_>, id: i32) {
-    if let Some(section) = active(studio).and_then(|timeline| {
+    if let Some(section) = active(studio).and_then(|(_, timeline)| {
         timeline
             .sections
             .iter()
@@ -186,13 +194,12 @@ fn select(studio: &Studio, ui: &SectionPlanning<'_>, id: i32) {
 }
 
 fn remove(studio: &mut Studio, ui: &SectionPlanning<'_>, id: i32) {
-    let Some(timeline) = active(studio) else {
+    let Some((sequence, timeline)) = active(studio) else {
         return;
     };
     let mut sections = timeline.sections.clone();
     sections.retain(|section| section.id as i32 != id);
-    let timeline_id = timeline.id.clone();
-    let result = apply(studio, timeline_id, sections);
+    let result = apply(studio, sequence, sections);
     if result.is_ok() && ui.get_editing_id() == id {
         clear_form(ui);
     }
@@ -212,7 +219,7 @@ fn save_form(
     ui: &SectionPlanning<'_>,
     move_start: bool,
 ) -> Result<(), String> {
-    let timeline = active(studio).ok_or_else(|| t("sections.noTimeline"))?;
+    let (sequence, timeline) = active(studio).ok_or_else(|| t("sections.noTimeline"))?;
     let mut sections = timeline.sections.clone();
     let editing = u32::try_from(ui.get_editing_id()).unwrap_or(0);
     let existing = sections.iter_mut().find(|section| section.id == editing);
@@ -235,25 +242,28 @@ fn save_form(
         )
     };
     let anchor = if existing.is_none() || move_start {
-        let at = f64::from(studio.playhead);
-        if at >= timeline.duration() {
-            return Err(t("sections.cursorOutside"));
-        }
+        let doc = studio.doc();
+        let at = Tick::from_display_seconds(f64::from(studio.playhead))
+            .filter(|&at| Tick::ZERO <= at && at < doc.end_of(sequence))
+            .ok_or_else(|| t("sections.cursorOutside"))?;
         if ui.get_follow_clip() {
             let [selected] = studio.selection.as_slice() else {
                 return Err(t("sections.selectClip"));
             };
-            let clip = timeline
+            let clip = studio
                 .clip(selected)
-                .filter(|clip| clip.start <= at && at < clip.start + clip.duration)
+                .filter(|clip| doc_view::sequence_of(doc, clip) == Some(sequence))
+                .filter(|clip| clip.start <= at && at < doc_view::end(clip))
                 .ok_or_else(|| t("sections.selectClip"))?;
             Some(SectionAnchor::Clip {
-                clip_id: clip.id.clone(),
-                offset: at - clip.start,
-                fallback: at,
+                clip_id: selected.clone(),
+                offset: (at - clip.start).display_seconds(),
+                fallback: at.display_seconds(),
             })
         } else {
-            Some(SectionAnchor::Time { at })
+            Some(SectionAnchor::Time {
+                at: at.display_seconds(),
+            })
         }
     } else {
         None
@@ -275,22 +285,22 @@ fn save_form(
             planned,
         });
     }
-    let timeline_id = timeline.id.clone();
-    apply(studio, timeline_id, sections)
+    apply(studio, sequence, sections)
 }
 
-fn apply(studio: &mut Studio, timeline_id: String, sections: Vec<Section>) -> Result<(), String> {
+fn apply(studio: &mut Studio, sequence: SequenceId, sections: Vec<Section>) -> Result<(), String> {
     studio
-        .try_apply(Command::SetTimelineSections {
-            timeline_id,
-            sections,
-        })
+        .try_apply(Command::SetTimelineSections { sequence, sections })
         .map(|_| ())
         .map_err(|_| t("sections.saveError"))
 }
 
-fn chapters(timeline: &Timeline) -> Result<String, ChapterError> {
-    let rows = SectionTiming::on_timeline(&timeline.sections, timeline);
+fn chapters(
+    doc: &Model,
+    sequence: SequenceId,
+    timeline: &Sequence,
+) -> Result<String, ChapterError> {
+    let rows = SectionTiming::on_timeline(&timeline.sections, doc, sequence);
     let mut result = String::new();
     for (second, name) in publication_chapters(&rows)? {
         result.push_str(&running_time(second as f64));
@@ -314,12 +324,13 @@ fn export_chapters(studio: &Studio, ui: &SectionPlanning<'_>) {
     let Some(session) = studio.session.as_ref() else {
         return;
     };
-    let timeline = session.project().active();
-    if let Err(error) = chapters(timeline) {
+    let Some((sequence, timeline)) = active(studio) else {
+        return;
+    };
+    if let Err(error) = chapters(studio.doc(), sequence, timeline) {
         ui.set_error(chapter_error(error).into());
         return;
     }
-    let timeline_id = timeline.id.clone();
     let folder = PathBuf::from(session.path());
     let epoch = host::project_epoch();
     let title = t("sections.export");
@@ -333,10 +344,10 @@ fn export_chapters(studio: &Studio, ui: &SectionPlanning<'_>) {
         move |studio, app, _, path| {
             let ui = app.global::<SectionPlanning>();
             let result = (|| {
-                let timeline = active(studio)
-                    .filter(|timeline| host::project_epoch() == epoch && timeline.id == timeline_id)
+                let (_, timeline) = active(studio)
+                    .filter(|(id, _)| host::project_epoch() == epoch && *id == sequence)
                     .ok_or_else(|| t("sections.noTimeline"))?;
-                let text = chapters(timeline).map_err(chapter_error)?;
+                let text = chapters(studio.doc(), sequence, timeline).map_err(chapter_error)?;
                 let path = path.with_extension("txt");
                 std::fs::write(&path, text)
                     .map_err(|error| tf("sections.exportError", &[&error]))?;

@@ -182,7 +182,7 @@ pub(super) fn render_join(
     cancelled: &AtomicBool,
 ) -> Result<Arc<[[i16; 2]]>, String> {
     active(cancelled)?;
-    let duration = snapshot.project().active().duration();
+    let duration = crate::doc_view::duration(&snapshot.document()).display_seconds();
     if !at.is_finite() || at <= 0.0 || at >= duration {
         return Err(t("chatUi.pauseOutsideTimeline"));
     }

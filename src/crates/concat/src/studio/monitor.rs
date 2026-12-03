@@ -4,6 +4,11 @@
 
 use super::*;
 
+/// How many titles a change in flight paints on the window's thread: the
+/// one being changed, or the few a batch edit touches. More than that are
+/// a timeline not painted yet, and wait for the painter's thread.
+const LIVE_AT_ONCE: usize = 4;
+
 impl Studio {
     // ── the monitor ──
 
@@ -18,21 +23,18 @@ impl Studio {
 
     /// What the monitor draws at the playhead: the document flattened with
     /// its titles, plus the frame's own additions - a look being shown, a
-    /// cutout being painted - and the session's settings. None without a
-    /// project.
+    /// cutout being painted - and the frame they are drawn to. None without
+    /// a project.
     pub fn preview_clips(
         &mut self,
-    ) -> Option<(
-        std::sync::Arc<Vec<concat_export::ExportClip>>,
-        concat_project::DocumentSettings,
-    )> {
+    ) -> Option<(std::sync::Arc<Vec<concat_export::ExportClip>>, model::Frame)> {
         let session = self.session.as_ref()?;
         if let Some(scene) = crate::object_follow::selecting_preview(self) {
             return Some(scene);
         }
         // A library file on the monitor: its clip alone, flattened once.
         if let Some(source) = self.source.as_ref() {
-            return Some((std::sync::Arc::clone(&source.clips), session.settings()));
+            return Some((std::sync::Arc::clone(&source.clips), session.frame()));
         }
         // The echo when there is one: a picture being dragged on the stage
         // is drawn where the pointer has it, not where the document last
@@ -54,57 +56,39 @@ impl Studio {
         let clips = if cached {
             std::sync::Arc::clone(&self.flat.as_ref().expect("checked").3)
         } else {
-            let mut clips = concat_export::flatten::flatten_timeline_in(
-                self.project(),
-                None,
-                Some(&project_dir),
-            );
-            // Titles, painted to pictures and rejoined; see concat-host's titles.
-            if self.echo.is_some() {
-                // A change in flight: the titles are painted in memory at
-                // the monitor's size and handed to it as pixels - no file
-                // per pointer step - and the blocks they report are scaled
-                // back up to the output's terms, which the stage measures
-                // in. Nothing is written until the change is committed.
-                let (shown_w, shown_h) = crate::panes::monitor::MonitorPane::frame_size(
-                    self.quality_of(),
-                    (width, height),
-                );
-                let scale = f64::from(shown_w) / f64::from(width);
-                let up = |px: u32| (f64::from(px) / scale).round() as u32;
-                let up_off = |px: i32| (f64::from(px) / scale).round() as i32;
-                for title in self
-                    .host
+            let mut clips = doc_view::flattened(self.doc(), Some(&project_dir));
+            // Titles, painted to pictures and rejoined; see concat-host's
+            // titles. Always at the output's own size, whatever the
+            // monitor's quality: a title is painted once, the monitor
+            // scales it like any picture, and Quarter, Half and Full share
+            // one painting - where each quality, and each change in flight,
+            // painted every caption again at its own size. Held in memory
+            // as its words alone, and handed to the monitor once each.
+            let (titles, complete) = if self.echo.is_some() {
+                // A change in flight: the title being changed is painted
+                // on the spot, the rest are the paintings already held. A
+                // timeline not painted yet is left to the painter below.
+                self.host
                     .titles
-                    .clips_live(self.project(), shown_w, shown_h)
-                {
-                    self.title_blocks.insert(
-                        title.clip_id,
-                        (
-                            (up(title.block.0), up(title.block.1)),
-                            (up_off(title.offset.0), up_off(title.offset.1)),
-                        ),
-                    );
-                    if let Some(frame) = title.frame {
-                        self.host
-                            .monitor
-                            .hold_still(std::path::Path::new(&title.clip.path), frame);
-                    }
-                    clips.push(title.clip);
-                }
+                    .clips_live_within(self.doc(), width, height, LIVE_AT_ONCE)
             } else {
                 // The titles painted already; the rest are painted on a
                 // thread of their own and the frame asked for again when
                 // they are in. A transcribed interview is hundreds of
                 // captions, and painting them here held the window.
-                let (titles, complete) = self.host.titles.ready(self.project(), width, height);
-                for title in titles {
-                    self.title_blocks
-                        .insert(title.clip_id, (title.block, title.offset));
-                    clips.push(title.clip);
+                self.host.titles.ready_live(self.doc(), width, height)
+            };
+            for title in titles {
+                self.title_blocks
+                    .insert(title.clip_id.to_string(), (title.block, title.offset));
+                if let Some(held) = title.held {
+                    self.host
+                        .monitor
+                        .hold_sparse(std::path::Path::new(&title.clip.path), held);
                 }
-                painted_all = complete;
+                clips.push(title.clip);
             }
+            painted_all = complete;
             let clips = std::sync::Arc::new(clips);
             // Kept only once every title is in it, so the frame after the
             // painter is done flattens again and finds them.
@@ -120,7 +104,7 @@ impl Studio {
         // frame only, as the layer it would be: over every track, the
         // whole way along, at full strength. The timeline is as it was.
         if let Some(filter_id) = self.audition.clone() {
-            let effects = vec![AppliedFilter::new(filter_id)];
+            let effects = vec![concat_effects::AppliedFilter::new(filter_id)];
             let track = clips
                 .iter()
                 .map(|flat| flat.track)
@@ -145,9 +129,9 @@ impl Studio {
         // stroke shows what it grabbed against what it left.
         if self.painting
             && let Some(target) = self.paint_target()
-            && let Some(media) = self.project().media_by_id(&target.media_id)
+            && let Some(media) = doc_view::media_of(self.doc(), target)
         {
-            let (path, start) = (media.path.clone(), target.start);
+            let (path, start) = (media.path.clone(), doc_view::start_s(target));
             if let Some(flat) = own
                 .get_or_insert_with(|| (*clips).clone())
                 .iter_mut()
@@ -157,7 +141,7 @@ impl Studio {
             }
         }
         let clips = own.map(std::sync::Arc::new).unwrap_or(clips);
-        let settings = session.settings();
+        let settings = session.frame();
         if !painted_all {
             self.paint_titles(width, height);
         }
@@ -179,10 +163,10 @@ impl Studio {
         self.titles_painting = true;
         self.titles_tried = Some(attempt);
         let titles = std::sync::Arc::clone(&self.host.titles);
-        let project = self.project().clone();
+        let project = Doc::clone(self.doc());
         crate::host::spawn_in_project_publishing(
             move || {
-                titles.clips(&project, width, height);
+                titles.paint_live_all(&project, width, height);
             },
             |studio, _, _, ()| {
                 studio.titles_painting = false;
@@ -243,7 +227,7 @@ impl Studio {
                         let mut studio = shell.studio.borrow_mut();
                         let end = studio.duration();
                         let position = studio.host.playback.position_now() as f32;
-                        let fps = studio.project().active().video.rate();
+                        let fps = doc_view::rate(studio.doc());
                         let frame = (f64::from(position) * fps + 1e-6).floor() as i64;
                         if position < end && shown == Some(frame) {
                             return;

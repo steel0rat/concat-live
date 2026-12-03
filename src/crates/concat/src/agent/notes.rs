@@ -6,13 +6,16 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
-use concat_project::model::{Timeline, ranges::MAX_TIME};
+use concat_doc::model::{LegacyIds, Model};
+
+use crate::doc_view;
 use serde::{Deserialize, Serialize};
 
 use super::storage::{read_json, write_json};
 
 const FILE: &str = "concat-notes.json";
-const VERSION: u32 = 1;
+const MAX_TIME: f64 = 360_000.0;
+const VERSION: u32 = 2;
 const MAX_NOTES: usize = 4096;
 const MAX_NOTE_CHARS: usize = 4096;
 const MAX_ID: u32 = i32::MAX as u32;
@@ -48,7 +51,7 @@ pub(super) enum NoteAnchor {
 }
 
 impl NoteAnchor {
-    pub(super) fn resolve(&self, timeline: &Timeline) -> [f64; 2] {
+    pub(super) fn resolve(&self, model: &Model) -> [f64; 2] {
         match self {
             Self::Point { time } => [*time, *time],
             Self::Range { start, end } => [*start, *end],
@@ -57,9 +60,9 @@ impl NoteAnchor {
                 offset,
                 fallback,
             } => {
-                let time = timeline
-                    .clip(clip_id)
-                    .map_or(*fallback, |clip| clip.start + offset.min(clip.duration));
+                let time = doc_view::item_by(model, clip_id).map_or(*fallback, |clip| {
+                    doc_view::start_s(clip) + offset.min(doc_view::len_s(clip))
+                });
                 [time, time]
             }
         }
@@ -140,13 +143,26 @@ impl NotesDocument {
 pub(super) struct TimelineNotes {
     file: PathBuf,
     stored: NotesDocument,
+    legacy_ids: LegacyIds,
 }
 
 impl TimelineNotes {
+    #[cfg(test)]
     pub(super) fn load(folder: &Path) -> Result<Self, String> {
+        Self::for_project(folder, &Model::default())
+    }
+
+    pub(super) fn for_project(folder: &Path, model: &Model) -> Result<Self, String> {
         let file = folder.join(FILE);
-        let stored = Self::read_document(&file)?;
-        Ok(Self { file, stored })
+        let legacy_ids = LegacyIds::from_residual(&model.residual)
+            .map_err(|error| format!("Could not restore project note anchors: {error}"))?
+            .unwrap_or_default();
+        let stored = Self::read_document(&file, &legacy_ids)?;
+        Ok(Self {
+            file,
+            stored,
+            legacy_ids,
+        })
     }
 
     pub(super) fn notes(&self) -> &[Note] {
@@ -247,11 +263,11 @@ impl TimelineNotes {
         })
     }
 
-    fn read_document(file: &Path) -> Result<NotesDocument, String> {
-        let document: NotesDocument = read_json(file)
+    fn read_document(file: &Path, legacy_ids: &LegacyIds) -> Result<NotesDocument, String> {
+        let mut document: NotesDocument = read_json(file)
             .map_err(|error| format!("Could not read timeline notes. {error}"))?
             .unwrap_or_default();
-        if document.version != VERSION {
+        if !matches!(document.version, 1 | VERSION) {
             return Err(format!(
                 "Unsupported timeline notes format in {}.",
                 file.display()
@@ -259,6 +275,20 @@ impl TimelineNotes {
         }
         if !document.valid() {
             return Err(format!("Invalid timeline notes in {}.", file.display()));
+        }
+        if document.version == 1 && !legacy_ids.0.is_empty() {
+            for note in &mut document.notes {
+                let timeline = legacy_ids.0.get(&note.timeline_id);
+                if let NoteAnchor::Clip { clip_id, .. } = &mut note.anchor {
+                    *clip_id = timeline
+                        .and_then(|track| track.items.get(clip_id))
+                        .map_or_else(|| format!("legacy:{clip_id}"), ToString::to_string);
+                }
+                note.timeline_id = timeline.map_or_else(
+                    || format!("legacy:{}", note.timeline_id),
+                    |track| track.sequence.to_string(),
+                );
+            }
         }
         Ok(document)
     }
@@ -268,7 +298,7 @@ impl TimelineNotes {
         edit: impl FnOnce(&mut NotesDocument, u64) -> Result<R, String>,
     ) -> Result<R, String> {
         let _lock = self.lock()?;
-        let mut next = Self::read_document(&self.file)?;
+        let mut next = Self::read_document(&self.file, &self.legacy_ids)?;
         if next != self.stored {
             return Err(
                 "Timeline notes changed on disk. Reopen the project to reload them.".into(),
@@ -280,6 +310,7 @@ impl TimelineNotes {
             .ok_or_else(|| "No more timeline note revisions are available.".to_owned())?;
         let result = edit(&mut next, revision)?;
         if next != self.stored {
+            next.version = VERSION;
             next.revision = revision;
             // Retain the decoded representation for the next compare, including JSON float rounding.
             let persisted = serde_json::to_vec(&next)
@@ -327,10 +358,8 @@ fn validated_text(text: &str) -> Result<&str, String> {
 
 #[cfg(test)]
 mod tests {
+    use concat_doc::model::{Content, Item};
     use std::fs;
-    use std::sync::Arc;
-
-    use concat_project::model::{Clip, ClipKind};
 
     use super::super::storage::Scratch;
     use super::*;
@@ -409,7 +438,7 @@ mod tests {
         let path = folder.path().join(FILE);
         for invalid in [
             b"unfinished" as &[u8],
-            br#"{"version":2,"revision":0,"lastId":0,"notes":[]}"#,
+            br#"{"version":3,"revision":0,"lastId":0,"notes":[]}"#,
             br#"{"version":1,"revision":0,"lastId":0,"notes":[],"unknown":true}"#,
         ] {
             fs::write(&path, invalid).unwrap();
@@ -421,27 +450,85 @@ mod tests {
     }
 
     #[test]
+    fn old_notes_follow_imported_ids_and_only_rewrite_on_edit() {
+        use concat_doc::model::LegacyTimelineIds;
+
+        let folder = Scratch::new();
+        let file = folder.path().join(FILE);
+        let old = NotesDocument {
+            version: 1,
+            revision: 1,
+            last_id: 1,
+            notes: vec![Note {
+                id: 1,
+                timeline_id: "TL1".into(),
+                anchor: NoteAnchor::Clip {
+                    clip_id: "c2".into(),
+                    offset: 2.0,
+                    fallback: 9.0,
+                },
+                text: "Restore the dialog".into(),
+                status: NoteStatus::Open,
+                revision: 1,
+            }],
+        };
+        write_json(&file, &old).unwrap();
+        let before = fs::read(&file).unwrap();
+        let mut model = Model::default();
+        LegacyIds(
+            [(
+                "TL1".into(),
+                LegacyTimelineIds {
+                    sequence: "tl3".parse().unwrap(),
+                    items: [("c2".into(), "c7".parse().unwrap())].into(),
+                },
+            )]
+            .into(),
+        )
+        .preserve(&mut model.residual);
+        let mut notes = TimelineNotes::for_project(folder.path(), &model).unwrap();
+        assert_eq!(notes.notes()[0].timeline_id, "tl3");
+        assert!(
+            matches!(&notes.notes()[0].anchor, NoteAnchor::Clip { clip_id, .. } if clip_id == "c7")
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+        notes.edit(1, "Restore the dialog at the cut").unwrap();
+        let stored: NotesDocument = read_json(&file).unwrap().unwrap();
+        assert_eq!(stored.notes[0].text, "Restore the dialog at the cut");
+        assert_eq!(stored.version, VERSION);
+        let reopened = TimelineNotes::for_project(folder.path(), &model).unwrap();
+        assert_eq!(reopened.notes(), notes.notes());
+    }
+
+    #[test]
     fn clip_notes_follow_the_clip_and_fall_back_to_the_original_time() {
         let anchor = NoteAnchor::Clip {
             clip_id: "c1".into(),
             offset: 2.0,
             fallback: 9.0,
         };
-        let mut timeline = Timeline::default();
-        timeline.clips.push(Arc::new(Clip::blank(
-            "c1",
-            "T1",
-            ClipKind::Video,
-            "Footage",
-            7.0,
-            4.0,
-        )));
-        assert_eq!(anchor.resolve(&timeline), [9.0, 9.0]);
-        timeline.clip_mut("c1").unwrap().start = 20.0;
-        assert_eq!(anchor.resolve(&timeline), [22.0, 22.0]);
-        timeline.clip_mut("c1").unwrap().duration = 1.0;
-        assert_eq!(anchor.resolve(&timeline), [21.0, 21.0]);
-        timeline.clips.clear();
-        assert_eq!(anchor.resolve(&timeline), [9.0, 9.0]);
+        let mut model = Model::default();
+        let id = "c1".parse().unwrap();
+        let lane = "t1".parse().unwrap();
+        let clip = Item::new(
+            lane,
+            doc_view::tick(7.0),
+            doc_view::len(4.0),
+            Content::Layer,
+        );
+        model.items.insert(id, clip).unwrap();
+        assert_eq!(anchor.resolve(&model), [9.0, 9.0]);
+        model
+            .items
+            .update(id, |clip| clip.start = doc_view::tick(20.0))
+            .unwrap();
+        assert_eq!(anchor.resolve(&model), [22.0, 22.0]);
+        model
+            .items
+            .update(id, |clip| clip.len = doc_view::len(1.0))
+            .unwrap();
+        assert_eq!(anchor.resolve(&model), [21.0, 21.0]);
+        model.items.remove(id).unwrap();
+        assert_eq!(anchor.resolve(&model), [9.0, 9.0]);
     }
 }

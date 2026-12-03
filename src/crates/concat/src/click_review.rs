@@ -12,9 +12,11 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use concat_doc::model::SequenceId;
 use concat_host::playback::Playback;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
+use crate::doc_view;
 use crate::host::{self, Shell};
 use crate::i18n::{t, tf};
 use crate::studio::{Gesture, Studio};
@@ -32,7 +34,7 @@ struct Audition {
 struct State {
     epoch: u64,
     revision: u64,
-    timeline: String,
+    timeline: SequenceId,
     review: Review,
     results: Vec<Detected>,
     rows: Rc<VecModel<ClickRowData>>,
@@ -49,7 +51,7 @@ impl State {
             && studio
                 .session
                 .as_ref()
-                .is_some_and(|session| session.project().active_timeline_id == self.timeline)
+                .is_some_and(|session| session.showing() == Some(self.timeline))
     }
 
     fn stop(&mut self) {
@@ -98,7 +100,10 @@ pub(crate) fn open(studio: &mut Studio) {
     let Some(session) = studio.session.as_ref() else {
         return;
     };
-    let draft = Review::capture(session.project(), |id| studio.locked(id));
+    let Some(timeline) = session.showing() else {
+        return;
+    };
+    let draft = Review::capture(&session.document(), |id| studio.lane_locked(id));
     let joins = draft.joins.clone();
     let snapshot = session.snapshot();
     let rows = Rc::new(VecModel::default());
@@ -109,7 +114,7 @@ pub(crate) fn open(studio: &mut Studio) {
     let state = State {
         epoch: host::project_epoch(),
         revision: studio.edit_revision(),
-        timeline: session.project().active_timeline_id.clone(),
+        timeline,
         review: draft,
         results: Vec::new(),
         rows: Rc::clone(&rows),
@@ -136,7 +141,7 @@ pub(crate) fn open(studio: &mut Studio) {
         move || {
             audio::detect(
                 &snapshot.flattened_clips(),
-                snapshot.project().active().duration(),
+                doc_view::duration(&snapshot.document()).display_seconds(),
                 &joins,
                 &worker,
             )
@@ -157,11 +162,9 @@ pub(crate) fn open(studio: &mut Studio) {
                             .iter()
                             .map(|found| {
                                 let join = &state.review.joins[found.join];
-                                let left = studio
-                                    .clip(&join.left_id)
+                                let left = doc_view::item(studio.committed(), join.left_id)
                                     .map_or("", |clip| clip.name.as_str());
-                                let right = studio
-                                    .clip(&join.right_id)
+                                let right = doc_view::item(studio.committed(), join.right_id)
                                     .map_or("", |clip| clip.name.as_str());
                                 log::debug!(
                                     "Audio join {:.3}s on {}: step {} samples",
@@ -256,8 +259,9 @@ fn audition(studio: &mut Studio, app: &App, row: i32, after: bool) {
         let preview = if after {
             match state
                 .review
-                .fades(session.project(), &[join_index], |id| studio.locked(id))
-            {
+                .fades(&session.document(), &[join_index], |id| {
+                    studio.lane_locked(id)
+                }) {
                 Ok(command) => Some(command),
                 Err(error) => {
                     ui.set_error(message(error).into());
@@ -289,11 +293,11 @@ fn audition(studio: &mut Studio, app: &App, row: i32, after: bool) {
     host::spawn_long_in_project(
         move || {
             if let Some(command) = preview {
-                snapshot.apply(command)?;
+                snapshot.apply(&command)?;
             }
             audio::render_audition(
                 &snapshot.flattened_clips(),
-                snapshot.project().active().duration(),
+                doc_view::duration(&snapshot.document()).display_seconds(),
                 at,
                 &worker,
             )
@@ -371,9 +375,10 @@ fn apply(studio: &mut Studio, app: &App) -> bool {
             .zip(state.rows.iter())
             .filter_map(|(found, item)| item.selected.then_some(found.join))
             .collect();
+        let session = studio.session.as_ref().ok_or(FadeError::ProjectChanged)?;
         state
             .review
-            .fades(studio.project(), &chosen, |id| studio.locked(id))
+            .fades(&session.document(), &chosen, |id| studio.lane_locked(id))
     });
     let ui = app.global::<ClickReview>();
     let command = match draft {

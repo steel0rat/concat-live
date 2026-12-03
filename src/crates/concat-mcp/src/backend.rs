@@ -137,9 +137,9 @@ impl Window {
     }
 
     /// Connects to the server at `address` with `token`.
-    pub fn connect(address: SocketAddr, token: &str) -> Result<Window, String> {
+    pub fn connect(address: SocketAddr, token: impl AsRef<str>) -> Result<Window, String> {
         Ok(Window {
-            client: Client::connect(address, token, PATIENCE)?,
+            client: Client::connect(address, token.as_ref(), PATIENCE)?,
             client_id: None,
         })
     }
@@ -294,7 +294,7 @@ mod tests {
                 video: None,
             },
         );
-        let tracks = created["project"]["timelines"][0]["tracks"]
+        let tracks = crate::summary::view(&created)["timeline"]["tracks"]
             .as_array()
             .expect("tracks")
             .len();
@@ -372,7 +372,7 @@ mod tests {
         proxy.join().expect("the reply was discarded");
         let seen = result(&server, Request::ProjectGet { path });
         assert_eq!(
-            seen["project"]["timelines"][0]["tracks"]
+            crate::summary::view(&seen)["timeline"]["tracks"]
                 .as_array()
                 .expect("tracks")
                 .len(),
@@ -401,7 +401,7 @@ mod tests {
         proxy.join().expect("the first reply was discarded");
         assert!(reconnected);
         assert_eq!(
-            answer["project"]["timelines"][0]["tracks"]
+            crate::summary::view(&answer)["timeline"]["tracks"]
                 .as_array()
                 .expect("tracks")
                 .len(),

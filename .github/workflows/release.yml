@@ -1,8 +1,7 @@
 name: Release
 
-# Stable Concat Live releases publish macOS packages from our fork.
-# The original desktop CI remains the gate. A release is a draft until a
-# person reviews and publishes it, when automatic updates can discover it.
+# Stable Concat Live releases validate and publish macOS packages.
+# A release is a draft until a person publishes it from GitHub Releases.
 on:
   push:
     tags: ["v*"]
@@ -71,6 +70,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.check.outputs.tag }}
+      skip_linux: true
       skip_windows: true
 
   # Build the exact tag while CI checks it. Publishing waits for both.
@@ -93,7 +93,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: bundles
-          pattern: Concat-*
+          pattern: Concat-macos-*
           merge-multiple: true
 
       # The tree the release is cut from: the notes are read out of its

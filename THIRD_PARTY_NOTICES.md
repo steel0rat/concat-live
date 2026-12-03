@@ -30,7 +30,7 @@ encoders, MediaCodec). Which build a binary carries:
   OpenH264 compiled from source, as BtbN's is, does not carry Cisco's
   patent licence, which covers Cisco's own binary only; neither carries
   any HEVC patent licence.
-- Android and iOS: an LGPL-2.1-or-later build compiled from FFmpeg's source
+- Android: an LGPL-2.1-or-later build compiled from FFmpeg's source
   by `src/scripts/ffmpeg-mobile.sh`, with the platform's codecs and nothing
   else, linked statically.
 
@@ -194,6 +194,19 @@ carried espeak-ng (GPL-3.0-or-later), with the Kokoro (Apache-2.0) and Pocket
 TTS (CC-BY-4.0) voices; those releases' own notices describe them. No current
 build contains any of them.
 
+## Bungee, Eigen and PFFFT
+
+A clip played at another speed with its pitch kept is stretched by
+Bungee (https://github.com/bungee-audio-stretch/bungee, Copyright (C)
+2020-2026 Parabola Research Limited, MPL-2.0), compiled into the app with
+Eigen (https://gitlab.com/libeigen/eigen, MPL-2.0) and PFFFT
+(https://bitbucket.org/jpommier/pffft, Copyright (c) 2013 Julien Pommier,
+FFTPACK licence, Copyright (c) 2004 the University Corporation for
+Atmospheric Research). Their source, unmodified, with their licence texts
+and the commits it is taken from, is in
+`src/crates/concat-stretch/third_party/`; MPL-2.0's text is at
+https://mozilla.org/MPL/2.0/.
+
 ## ONNX Runtime
 
 The cutout models run on Microsoft's ONNX Runtime
@@ -251,8 +264,8 @@ mirror of the sources named above, described below. They are all run by
 ONNX Runtime
 (https://github.com/microsoft/onnxruntime, MIT) through the `ort` crate
 (https://github.com/pykeio/ort, MIT OR Apache-2.0), with the platform's
-own accelerator behind it where the runtime has one: CoreML on macOS and
-iOS, NNAPI on Android. How each platform carries the runtime is under
+own accelerator behind it where the runtime has one: CoreML on macOS,
+NNAPI on Android. How each platform carries the runtime is under
 "ONNX Runtime" above.
 
 ## The model mirror

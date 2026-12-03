@@ -24,7 +24,7 @@ mod turns;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, read_dir};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::rc::Rc;
@@ -33,12 +33,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use concat_doc::model::{Model as Doc, SequenceId};
 use concat_mcp::Backend;
 use serde_json::Value;
 use slint::{ComponentHandle, Model, VecModel};
 
-use crate::studio::Studio;
-use crate::ui::{Agent, AgentApprovalData, AgentMessageData, AgentSavedChatData, App};
+use crate::ui::{
+    Agent, AgentApprovalData, AgentAttachmentData, AgentMessageData, AgentSavedChatData, App,
+};
+use crate::{doc_view, studio::Studio};
 use actions::QuickActions;
 use continuity::{ChatState, ProjectChats, project_key};
 use cutaways::{CutawayBrief, CutawayError};
@@ -62,18 +65,25 @@ use turns::{Checkpoint, EditReceipt, MarkedRange, TimelineInput, TurnEdits};
 /// A read-only snapshot of the current timeline's review notes.
 pub(crate) fn review_notes(
     folder: &Path,
-    timeline: &concat_project::model::Timeline,
+    doc: &Doc,
+    sequence: SequenceId,
 ) -> Result<String, String> {
     use crate::i18n::{t, tf};
     use notes::{NoteStatus, TimelineNotes};
     use std::fmt::Write;
 
-    let saved = TimelineNotes::load(folder).map_err(|_| t("review.notesUnavailable"))?;
+    let saved =
+        TimelineNotes::for_project(folder, doc).map_err(|_| t("review.notesUnavailable"))?;
+    let timeline = doc
+        .sequences
+        .get(sequence)
+        .ok_or_else(|| t("review.notesUnavailable"))?;
+    let timeline_id = sequence.to_string();
     let mut rows = saved
         .notes()
         .iter()
-        .filter(|note| note.timeline_id == timeline.id)
-        .map(|note| (note.anchor.resolve(timeline), note))
+        .filter(|note| note.timeline_id == timeline_id)
+        .map(|note| (note.anchor.resolve(doc), note))
         .collect::<Vec<_>>();
     rows.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]).then_with(|| a.1.id.cmp(&b.1.id)));
     let mut output = tf("review.notesHeader", &[&timeline.name]);
@@ -83,7 +93,7 @@ pub(crate) fn review_notes(
         output.push('\n');
         return Ok(output);
     }
-    let rate = timeline.video.rate();
+    let rate = timeline.frame.rate.display_per_second();
     let nominal = rate.round().max(1.0) as i64;
     let clock = |value: f64| {
         let frames = (value.max(0.0) * rate).round() as i64;
@@ -126,6 +136,7 @@ thread_local! {
 pub(crate) fn refresh_language() {
     with_pane(|pane| {
         pane.publish_quick_actions();
+        pane.show_files();
         pane.publish();
     });
 }
@@ -226,6 +237,19 @@ pub(crate) fn install(app: &App) {
     global.on_load_earlier(|| with_pane(AgentPane::load_earlier));
     global.on_choose_workspace(|| with_pane(AgentPane::choose_workspace));
     global.on_choose_files(|| with_pane(AgentPane::choose_files));
+    #[cfg(target_os = "macos")]
+    global.set_photo_paste_available(true);
+    #[cfg(target_os = "macos")]
+    global.on_paste_photo({
+        let app = app.as_weak();
+        move || {
+            let mut handled = false;
+            if app.upgrade().is_some_and(|app| !app.get_sheet_up()) {
+                with_pane(|pane| handled = pane.paste_photo());
+            }
+            handled
+        }
+    });
     let drop_app = app.as_weak();
     global.on_can_drop_payload(move |data| {
         drop_app.upgrade().is_some_and(|app| !app.get_sheet_up())
@@ -307,8 +331,15 @@ pub(crate) fn install(app: &App) {
         "Choose a working folder to start"
     };
     let mut config = None;
+    #[cfg(target_os = "macos")]
+    let mut photo_folder = None;
     crate::host::Shell::with(|shell, _| {
-        config = Some(shell.studio.borrow().host.dirs.config.clone());
+        let studio = shell.studio.borrow();
+        config = Some(studio.host.dirs.config.clone());
+        #[cfg(target_os = "macos")]
+        {
+            photo_folder = Some(studio.host.dirs.data.join("agent-photos"));
+        }
     });
     PANE.with_borrow_mut(|slot| {
         *slot = Some(AgentPane {
@@ -336,6 +367,9 @@ pub(crate) fn install(app: &App) {
             pending_send: None,
             quick_actions: config.as_deref().map(QuickActions::new),
             files: Vec::new(),
+            #[cfg(target_os = "macos")]
+            photo_folder,
+            photo_previews: HashMap::new(),
             range: None,
             notes: NotePane::default(),
             forms: AgentForms::default(),
@@ -627,6 +661,7 @@ enum Submission {
 struct PreparedTurn {
     detail: String,
     label: String,
+    photos: Vec<PathBuf>,
     scope: Option<Arc<LiveEditScope>>,
 }
 
@@ -676,6 +711,9 @@ struct AgentPane {
     pending_send: Option<PendingSend>,
     quick_actions: Option<QuickActions>,
     files: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    photo_folder: Option<PathBuf>,
+    photo_previews: HashMap<PathBuf, Option<slint::Image>>,
     range: Option<MarkedRange>,
     notes: NotePane,
     forms: AgentForms,
@@ -1188,6 +1226,7 @@ impl AgentPane {
                     id: key.into(),
                     role: message.role.into(),
                     text: cap(&message.text).into(),
+                    photos: self.photo_model(&message.photos),
                     streaming: false,
                     failed: false,
                     ..Default::default()
@@ -1507,24 +1546,121 @@ impl AgentPane {
         );
     }
 
-    fn show_files(&self) {
-        if let Some(app) = self.ui.upgrade() {
-            app.global::<Agent>().set_attachments(
-                Rc::new(VecModel::from(
-                    self.files
-                        .iter()
-                        .map(|path| {
-                            path.file_name()
-                                .unwrap_or(path.as_os_str())
-                                .to_string_lossy()
-                                .as_ref()
-                                .into()
-                        })
-                        .collect::<Vec<slint::SharedString>>(),
-                ))
-                .into(),
-            );
+    fn preview(&self, path: &Path) -> Option<slint::Image> {
+        self.photo_previews
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| photo_thumbnail(path))
+    }
+
+    fn photo_paths(&self, files: &[PathBuf]) -> Vec<PathBuf> {
+        files
+            .iter()
+            .filter(|path| self.preview(path).is_some())
+            .cloned()
+            .collect()
+    }
+
+    fn photo_model(&self, files: &[PathBuf]) -> slint::ModelRc<slint::Image> {
+        let photos: Vec<_> = files.iter().filter_map(|path| self.preview(path)).collect();
+        Rc::new(VecModel::from(photos)).into()
+    }
+
+    fn show_files(&mut self) {
+        self.photo_previews
+            .retain(|path, _| self.files.contains(path));
+        let Some(app) = self.ui.upgrade() else { return };
+        let mut rows = Vec::new();
+        for path in &self.files {
+            let preview = self
+                .photo_previews
+                .entry(path.clone())
+                .or_insert_with(|| photo_thumbnail(path));
+            rows.push(AgentAttachmentData {
+                name: attachment_name(path).into(),
+                has_preview: preview.is_some(),
+                preview: preview.clone().unwrap_or_default(),
+            });
         }
+        let global = app.global::<Agent>();
+        global.set_has_photo(rows.iter().any(|row| row.has_preview));
+        global.set_attachments(Rc::new(VecModel::from(rows)).into());
+    }
+
+    fn has_attachment_space(&self) -> bool {
+        self.files.len()
+            + self
+                .pending_send
+                .as_ref()
+                .and_then(|pending| pending.draft.as_ref())
+                .map_or(0, |draft| draft.files.len())
+            < MAX_ATTACHMENTS
+    }
+
+    #[cfg(target_os = "macos")]
+    fn paste_photo(&mut self) -> bool {
+        use crate::i18n::{t, tf};
+        use crate::platform::{ClipboardPhotos, clipboard_photos};
+
+        if !self.allowed()
+            || self.history.open
+            || self.history.opening.is_some()
+            || self.dictation.active()
+        {
+            return false;
+        }
+        let photos = match clipboard_photos() {
+            Ok(Some(photos)) => photos,
+            Ok(None) => return false,
+            Err(()) => {
+                self.error = t("chatUi.pastePhotoUnreadable");
+                self.publish();
+                return true;
+            }
+        };
+        let paths = match photos {
+            ClipboardPhotos::Files(paths) => {
+                let paths: Vec<_> = paths
+                    .into_iter()
+                    .filter(|path| self.preview(path).is_some())
+                    .take(MAX_ATTACHMENTS + 1)
+                    .collect();
+                if paths.is_empty() {
+                    return false;
+                }
+                paths
+            }
+            ClipboardPhotos::Encoded(bytes) => {
+                if !self.has_attachment_space() {
+                    self.error = tf("chatUi.attachmentLimit", &[&MAX_ATTACHMENTS]);
+                    self.publish();
+                    return true;
+                }
+                let Some((format, preview)) = read_photo(std::io::Cursor::new(&bytes)) else {
+                    self.error = t("chatUi.pastePhotoUnreadable");
+                    self.publish();
+                    return true;
+                };
+                let extension = format.extensions_str()[0];
+                let path = self.photo_folder.as_deref().and_then(|folder| {
+                    storage::save_clipboard_photo(folder, &bytes, extension)
+                        .inspect_err(|error| {
+                            log::warn!("Could not save a clipboard photo: {error}")
+                        })
+                        .ok()
+                });
+                let Some(path) = path else {
+                    self.error = t("chatUi.pastePhotoSaveFailed");
+                    self.publish();
+                    return true;
+                };
+                self.photo_previews.insert(path.clone(), Some(preview));
+                vec![path]
+            }
+        };
+        self.error.clear();
+        self.attach_files(&paths);
+        true
     }
 
     fn attach_files(&mut self, paths: &[PathBuf]) {
@@ -1541,23 +1677,14 @@ impl AgentPane {
             if self.files.contains(&path) {
                 continue;
             }
-            if !path.is_file()
-                || path.to_str().is_none()
-                || self.files.len()
-                    + self
-                        .pending_send
-                        .as_ref()
-                        .and_then(|pending| pending.draft.as_ref())
-                        .map_or(0, |draft| draft.files.len())
-                    >= MAX_ATTACHMENTS
-            {
+            if !path.is_file() || path.to_str().is_none() || !self.has_attachment_space() {
                 rejected = true;
                 continue;
             }
             self.files.push(path);
         }
         if rejected {
-            self.error = format!("Use up to {MAX_ATTACHMENTS} local files with readable paths.");
+            self.error = crate::i18n::tf("chatUi.attachmentLimit", &[&MAX_ATTACHMENTS]);
         }
         if self.files.len() != previous_count {
             self.mark_chat_changed();
@@ -1615,9 +1742,10 @@ impl AgentPane {
             let timeline = TimelineInput::capture(studio, self.range.as_ref());
             self.publish_edit_scope(studio, &global);
             global.set_quick_ready(timeline.as_ref().is_some_and(TimelineInput::has_target));
-            global.set_cutaway_ready(studio.session.as_ref().is_some_and(|session| {
-                cutaways::selected_caption(session.project(), &studio.selection).is_some()
-            }));
+            global.set_cutaway_ready(
+                studio.session.is_some()
+                    && cutaways::selected_caption(studio.committed(), &studio.selection).is_some(),
+            );
             global.set_timeline_label(
                 timeline
                     .map(|context| context.label())
@@ -1710,24 +1838,19 @@ impl AgentPane {
                 studio.notify(&crate::i18n::t("chatUi.openOriginalForEdit"), false);
                 return;
             }
-            if !studio
-                .project()
-                .timelines
-                .iter()
-                .any(|timeline| timeline.id == link.timeline)
-            {
+            let Some(sequence) = doc_view::parse::<SequenceId>(&link.timeline)
+                .filter(|id| studio.committed().sequences.contains(*id))
+            else {
                 studio.notify(&crate::i18n::t("chatUi.editTimelineMissing"), false);
                 return;
-            }
+            };
             if !matches!(studio.gesture, crate::studio::Gesture::None) || studio.confirm.is_some() {
                 return;
             }
-            if studio.timeline().id != link.timeline {
+            if doc_view::showing(studio.committed()) != Some(sequence) {
                 studio.flush_commit();
                 let previous = studio.edit_revision();
-                studio.apply(concat_project::Command::SelectTimeline {
-                    timeline_id: link.timeline,
-                });
+                studio.apply(concat_doc::commands::Command::SelectTimeline { sequence });
                 with_pane(|pane| {
                     for (_, receipt) in &mut pane.receipts {
                         receipt.follow_timeline_switch(previous, studio);
@@ -1737,7 +1860,7 @@ impl AgentPane {
             studio.pause();
             studio.selection = studio
                 .clip(&link.clip)
-                .map(|clip| vec![clip.id.clone()])
+                .map(|_| vec![link.clip.clone()])
                 .unwrap_or_default();
             studio.seek(link.at);
             let screen = studio.lanes.width * studio.lanes.seconds_per_pixel;
@@ -1803,8 +1926,13 @@ impl AgentPane {
                 }
             });
             if let Some(before) = checkpoint {
-                studio.restore_chat_edit(before.project, before.settings.name);
-                studio.notify(&crate::i18n::t("chatUi.turnEditsReverted"), false);
+                match studio.restore_chat_edit(before.project, before.settings.name) {
+                    Ok(()) => studio.notify(&crate::i18n::t("chatUi.turnEditsReverted"), false),
+                    Err(error) => {
+                        log::warn!("Could not restore a chat checkpoint: {error}");
+                        studio.notify(&crate::i18n::t("chatUi.projectChangedBeforeRevert"), true);
+                    }
+                }
             } else {
                 studio.notify(&crate::i18n::t("chatUi.projectChangedBeforeRevert"), false);
             }
@@ -1925,7 +2053,7 @@ impl AgentPane {
                 && let Some(session) = studio.session.as_ref()
             {
                 captured = CutawayBrief::capture(
-                    session.project(),
+                    studio.committed(),
                     &studio.selection,
                     Path::new(session.path()),
                 )
@@ -1953,6 +2081,7 @@ impl AgentPane {
             PreparedTurn {
                 detail,
                 label: t("agent.cutaways"),
+                photos: Vec::new(),
                 scope: None,
             },
             self.models.selection(),
@@ -1967,7 +2096,7 @@ impl AgentPane {
         let Some(app) = self.ui.upgrade() else { return };
         let global = app.global::<Agent>();
         let text = global.get_draft().to_string();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && !global.get_has_photo() {
             return;
         }
         if self.files.iter().any(|path| !path.is_file()) {
@@ -2008,7 +2137,7 @@ impl AgentPane {
             label.push(
                 files
                     .iter()
-                    .filter_map(|path| path.file_name()?.to_str())
+                    .map(|path| attachment_name(path))
                     .collect::<Vec<_>>()
                     .join(", "),
             );
@@ -2018,6 +2147,7 @@ impl AgentPane {
         Ok(PreparedTurn {
             detail,
             label: label.join(" · "),
+            photos: self.photo_paths(files),
             scope,
         })
     }
@@ -2067,6 +2197,7 @@ impl AgentPane {
             && let Some(mut message) = self.messages.row_data(row)
         {
             message.context = turn.label.into();
+            message.photos = self.photo_model(&turn.photos);
             self.messages.set_row_data(row, message);
         }
         publish_turn_scope(
@@ -2079,6 +2210,7 @@ impl AgentPane {
                 text: text.clone(),
                 id: id.clone(),
                 detail: turn.detail,
+                photos: turn.photos,
                 selection,
                 context: self
                     .context
@@ -2094,7 +2226,11 @@ impl AgentPane {
         }
         self.active_turn = Some((agent_client_id(self.generation), TurnEdits::default()));
         if !matches!(submission, Submission::Queued) {
-            self.queue.current_prompt = Some(text.clone());
+            self.queue.current_prompt = Some(if text.trim().is_empty() {
+                crate::i18n::t("chatUi.photo")
+            } else {
+                text.clone()
+            });
         }
         let draft = match submission {
             Submission::Draft => {
@@ -2344,6 +2480,7 @@ enum Control {
         text: String,
         id: String,
         detail: String,
+        photos: Vec<PathBuf>,
         selection: ModelSelection,
         context: Context,
     },
@@ -2659,6 +2796,7 @@ fn run_worker(
                     text,
                     id,
                     detail,
+                    photos,
                     selection,
                     context: updated,
                 } => {
@@ -2666,7 +2804,7 @@ fn run_worker(
                     check_live(&context)?;
                     effects.extend(protocol.update_context(context.clone()));
                     protocol.selection = selection;
-                    effects.extend(protocol.submit_with_detail(text, id, detail)?);
+                    effects.extend(protocol.submit_with_detail(text, id, detail, photos)?);
                 }
                 Control::ContextChanged(updated) => {
                     context = updated;
@@ -2799,6 +2937,61 @@ fn effort_label(effort: &str) -> String {
         "ultra" => t("chatUi.effortUltra"),
         _ => effort.to_owned(),
     }
+}
+
+fn attachment_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    if name.starts_with("clipboard-photo-")
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|folder| folder == "agent-photos")
+    {
+        crate::i18n::t("chatUi.clipboardPhoto")
+    } else {
+        name.into_owned()
+    }
+}
+
+fn photo_thumbnail(path: &Path) -> Option<slint::Image> {
+    use image::ImageFormat::{Jpeg, Png};
+
+    if !matches!(image::ImageFormat::from_path(path).ok()?, Png | Jpeg) || !path.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    read_photo(BufReader::new(file)).map(|(_, preview)| preview)
+}
+
+fn read_photo(source: impl BufRead + Seek) -> Option<(image::ImageFormat, slint::Image)> {
+    use image::ImageDecoder;
+    use image::ImageFormat::{Jpeg, Png};
+
+    let reader = image::ImageReader::new(source).with_guessed_format().ok()?;
+    let format = reader
+        .format()
+        .filter(|format| matches!(format, Png | Jpeg))?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut photo = image::DynamicImage::from_decoder(decoder)
+        .ok()?
+        .thumbnail(192, 192);
+    if let Some(orientation) = orientation {
+        photo.apply_orientation(orientation);
+    }
+    let pixels = photo.into_rgba8();
+    let buffer = slint::SharedPixelBuffer::clone_from_slice(
+        pixels.as_raw(),
+        pixels.width(),
+        pixels.height(),
+    );
+    Some((format, slint::Image::from_rgba8(buffer)))
 }
 
 fn cap(text: &str) -> String {

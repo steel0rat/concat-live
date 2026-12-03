@@ -7,10 +7,13 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::doc_view::{self, Kind};
+use concat_doc::model::{Content, Item, ItemId, LinkKind, SequenceId};
+use concat_doc::{
+    Tick,
+    commands::{ClipPause, Command, pauses::validate_clip_pauses},
+};
 use concat_host::playback::Playback;
-use concat_project::Command;
-use concat_project::commands::{ClipPause, validate_clip_pauses};
-use concat_project::model::{Clip, ClipKind};
 use serde_json::json;
 use slint::{ComponentHandle, VecModel};
 
@@ -67,7 +70,7 @@ fn validate_selection(cuts: &[Cut], ids: &[u32]) -> Result<HashSet<u32>, String>
 }
 
 struct Target {
-    clips: Vec<String>,
+    clips: Vec<ItemId>,
     start: f64,
     end: f64,
 }
@@ -75,9 +78,9 @@ struct Target {
 struct Scope {
     epoch: u64,
     revision: u64,
-    timeline: String,
+    timeline: SequenceId,
     rate: f64,
-    end: Option<f64>,
+    end: Option<Tick>,
     targets: Vec<Target>,
 }
 
@@ -90,51 +93,57 @@ impl Scope {
             .session
             .as_ref()
             .ok_or_else(|| t("chatUi.pauseProjectRequired"))?;
-        let project = session.project();
-        let timeline = project.active();
-        let owner = |clip: &Clip| clip.detached_from.as_deref().unwrap_or(&clip.id).to_owned();
+        let model = studio.committed();
+        let timeline = session
+            .showing()
+            .ok_or_else(|| t("chatUi.pauseProjectRequired"))?;
+        let owner = |id, item: &Item| {
+            item.link
+                .as_ref()
+                .filter(|link| link.kind == LinkKind::SoundOf)
+                .map_or(id, |link| link.to)
+        };
         let selected: HashSet<_> = studio
             .selection
             .iter()
-            .filter_map(|id| timeline.clip(id))
-            .map(owner)
+            .filter_map(|id| {
+                let id = doc_view::parse(id)?;
+                let clip = doc_view::item(model, id)?;
+                Some(owner(id, clip))
+            })
             .collect();
-        let may_hear = |clip: &Clip| {
-            matches!(clip.kind, ClipKind::Audio | ClipKind::Video)
-                && clip.muted != Some(true)
-                && clip.volume > 0.0
-                && timeline
-                    .track(&clip.track_id)
-                    .is_some_and(|track| !track.muted)
-                && project
-                    .media
-                    .iter()
-                    .any(|media| media.id == clip.media_id && media.has_audio && !media.placeholder)
+        let may_hear = |clip: &Item| {
+            matches!(doc_view::kind(model, clip), Kind::Audio | Kind::Video)
+                && !clip.sound.muted
+                && (doc_view::value_at(&clip.sound.volume, clip.offset) > 0.0
+                    || clip.sound.volume.keys.iter().any(|key| key.value > 0.0))
+                && doc_view::lane(model, clip.lane).is_some_and(|lane| !lane.muted)
+                && matches!(&clip.content, Content::Media(cut) if
+                    doc_view::media(model, cut.media).is_some_and(|source| source.has_sound && !source.placeholder))
         };
         let mut targets = Vec::new();
-        for clip in &timeline.clips {
-            if clip.detached_from.is_some() || (range.is_none() && !selected.contains(&clip.id)) {
+        for (id, clip) in doc_view::items_of(model, timeline) {
+            if owner(id, clip) != id || (range.is_none() && !selected.contains(&id)) {
                 continue;
             }
-            let mut linked = vec![clip.as_ref()];
-            linked.extend(
-                timeline
-                    .clips
-                    .iter()
-                    .filter(|item| item.detached_from.as_deref() == Some(&clip.id))
-                    .map(|item| item.as_ref()),
-            );
-            if linked.iter().any(|item| studio.locked(&item.track_id))
-                || !linked.iter().any(|item| may_hear(item))
+            let mut linked = vec![(id, clip)];
+            linked.extend(model.items.index().tied_to(id).filter_map(|other| {
+                let item = doc_view::item(model, other)?;
+                (owner(other, item) == id).then_some((other, item))
+            }));
+            if linked.iter().any(|(_, item)| studio.lane_locked(item.lane))
+                || !linked.iter().any(|(_, item)| may_hear(item))
             {
                 continue;
             }
-            let [in_time, out_time] = range.unwrap_or([clip.start, clip.start + clip.duration]);
-            let start = clip.start.max(in_time);
-            let end = (clip.start + clip.duration).min(out_time);
+            let from = doc_view::start_s(clip);
+            let to = doc_view::end_s(clip);
+            let [in_time, out_time] = range.unwrap_or([from, to]);
+            let start = from.max(in_time);
+            let end = to.min(out_time);
             if end > start {
                 targets.push(Target {
-                    clips: linked.iter().map(|item| item.id.clone()).collect(),
+                    clips: linked.iter().map(|(id, _)| *id).collect(),
                     start,
                     end,
                 });
@@ -146,9 +155,9 @@ impl Scope {
         Ok(Self {
             epoch: host::project_epoch(),
             revision: studio.edit_revision(),
-            timeline: timeline.id.clone(),
-            rate: timeline.video.rate(),
-            end: range.map(|bounds| bounds[1]),
+            timeline,
+            rate: doc_view::rate(model),
+            end: range.map(|bounds| doc_view::tick(bounds[1])),
             targets,
         })
     }
@@ -159,7 +168,7 @@ impl Scope {
             && studio
                 .session
                 .as_ref()
-                .is_some_and(|session| session.project().active_timeline_id == self.timeline)
+                .is_some_and(|session| session.showing() == Some(self.timeline))
     }
 
     fn windows(&self) -> Vec<[f64; 2]> {
@@ -194,13 +203,13 @@ impl Scope {
                     let group: Vec<_> = target
                         .clips
                         .iter()
-                        .map(|clip_id| ClipPause {
-                            clip_id: clip_id.clone(),
-                            start,
-                            end,
+                        .map(|item| ClipPause {
+                            item: *item,
+                            start: doc_view::tick(start),
+                            end: doc_view::tick(end),
                         })
                         .collect();
-                    validate_clip_pauses(studio.timeline(), &group, self.end)
+                    validate_clip_pauses(studio.committed(), self.timeline, &group, self.end)
                         .is_ok()
                         .then_some(group)
                 })
@@ -224,7 +233,7 @@ impl Scope {
 
     fn command(&self, cuts: impl Iterator<Item = ClipPause>) -> Command {
         Command::TrimClipPauses {
-            timeline_id: self.timeline.clone(),
+            sequence: self.timeline,
             scope_end: self.end,
             cuts: cuts.collect(),
         }
@@ -576,15 +585,11 @@ impl AgentPane {
             .iter()
             .filter(|row| row.included || row.id == id)
             .collect();
-        let first_clip = &cut.changes[0].clip_id;
+        let first_clip = cut.changes[0].item;
         let removed: f64 = chosen
             .iter()
             .filter(|row| {
-                row.start < cut.start
-                    && row
-                        .changes
-                        .iter()
-                        .any(|change| &change.clip_id == first_clip)
+                row.start < cut.start && row.changes.iter().any(|change| change.item == first_clip)
             })
             .map(|row| row.end - row.start)
             .sum();
@@ -607,7 +612,7 @@ impl AgentPane {
         self.publish();
         host::spawn_long_in_project(
             move || {
-                snapshot.apply(command).map_err(|error| {
+                snapshot.apply(&command).map_err(|error| {
                     log::warn!("Preparing the audio for a pause-cut preview failed: {error}");
                     t("chatUi.pausePreviewPrepareFailed")
                 })?;
@@ -691,9 +696,8 @@ impl AgentPane {
                 }
                 let changes = selected.iter().flat_map(|cut| cut.changes.iter());
                 if changes.clone().any(|change| {
-                    studio
-                        .clip(&change.clip_id)
-                        .is_some_and(|clip| studio.locked(&clip.track_id))
+                    doc_view::item(studio.committed(), change.item)
+                        .is_some_and(|clip| studio.lane_locked(clip.lane))
                 }) {
                     pane.error = t("chatUi.pauseTracksLocked");
                 } else {

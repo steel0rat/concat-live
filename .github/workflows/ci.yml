@@ -22,9 +22,7 @@ on:
         description: Skip Windows tests when preparing a macOS-only release
         type: boolean
         default: false
-  # release.yml runs this before it builds anything: a tag on a red tree
-  # is not a release. It names the tag, because a release started by hand
-  # runs on main, and main is not what it builds.
+  # release.yml checks the selected tag while the packages are built.
   workflow_call:
     inputs:
       ref:
@@ -33,6 +31,10 @@ on:
         default: ""
       skip_windows:
         description: Skip Windows tests when preparing a macOS-only release
+        type: boolean
+        default: false
+      skip_linux:
+        description: Skip Linux builds and tests when preparing a macOS-only release
         type: boolean
         default: false
 
@@ -81,6 +83,7 @@ jobs:
 
   engine:
     name: ${{ matrix.name }}
+    if: ${{ !inputs.skip_linux }}
     runs-on: ubuntu-24.04
     # The full workspace build repeatedly lost its Linux runner. Each
     # test job compiles at most one version of the generated Slint window.
@@ -95,21 +98,16 @@ jobs:
             # The window activates these speech features in a workspace
             # build. Keep their tests when the window is built separately.
             packages: >-
-              --workspace --exclude concat --exclude concat-android
+              --workspace --exclude concat
               --features concat-speech/beats,concat-speech/chatterbox,concat-speech/isolate
           - task: editor-lib
             name: Editor library tests
-            # Keep the Slint feature selected by the Android shell in
-            # the workspace build.
-            packages: --package concat --features slint/backend-android-activity-06
+            packages: --package concat
             targets: --lib
           - task: editor-bin
             name: Editor binary tests
-            packages: --package concat --features slint/backend-android-activity-06
+            packages: --package concat
             targets: --bin concat
-          - task: android-shell
-            name: Android shell tests
-            packages: --package concat-android
     # Allow the per-step timeouts plus setup and reporting.
     timeout-minutes: 260
     env:
@@ -202,9 +200,8 @@ jobs:
       # memory (exit 143, every run 2026-11-04 to 11-10), and one after the
       # other ran past 35 minutes. So it is read once, in test mode
       # (--profile test), which is all of the library's code and its tests
-      # in one rustc. The Android shell is linted over a plain check of the
-      # library (--no-deps), not a second Clippy pass. The binary (main.rs
-      # and launch.rs) is not linted: selecting it makes the library a
+      # in one rustc. The binary (main.rs and launch.rs) is not linted:
+      # selecting it makes the library a
       # primary unit, which is a full second Clippy pass over the UI for
       # 270 lines. It is still built and its tests run below.
       # The rest of the workspace keeps every core.
@@ -214,27 +211,20 @@ jobs:
         working-directory: src
         run: |
           set -o pipefail
-          cargo clippy --workspace --exclude concat --exclude concat-android --all-targets -- -D warnings 2>&1 | tee clippy.log
+          cargo clippy --workspace --exclude concat --all-targets -- -D warnings 2>&1 | tee clippy.log
       - name: Clippy (the window)
-        if: matrix.task == 'lints'
+        if: ${{ !cancelled() && matrix.task == 'lints' }}
         timeout-minutes: 30
         working-directory: src
         run: |
           set -o pipefail
           cargo clippy -p concat --lib --profile test \
             --config 'profile.test.package.concat.codegen-units=256' -- -D warnings 2>&1 | tee clippy-window.log
-      - name: Clippy (the Android shell)
-        if: matrix.task == 'lints'
-        timeout-minutes: 25
-        working-directory: src
-        run: |
-          set -o pipefail
-          cargo clippy -p concat-android --all-targets --no-deps -- -D warnings 2>&1 | tee clippy-shell.log
 
       # rustc reached about 13 GiB RSS before the hosted runner shut down
       # compiling Slint. Add swap on the ephemeral runner for these builds.
       - name: Swap for editor test builds
-        if: matrix.task == 'editor-lib' || matrix.task == 'editor-bin' || matrix.task == 'android-shell'
+        if: matrix.task == 'editor-lib' || matrix.task == 'editor-bin'
         run: |
           set -euo pipefail
           swap_file="$(mktemp "$RUNNER_TEMP/concat-ci-swap.XXXXXX")"
@@ -247,11 +237,10 @@ jobs:
       # and a slow test are told apart by which step ran out of time. One
       # job at a time and no debug info, to stay inside the runner's
       # memory; the run below finds everything already built.
-      # The test build omits LLVM optimisation for JNI 0.22.4 and splits
-      # the generated window into the app profile's 256 codegen units.
+      # Split the generated window into the app profile's 256 codegen units.
       # Use the same settings for building and running each test group.
       - name: Build the tests
-        if: matrix.task != 'lints'
+        if: ${{ !cancelled() && matrix.task != 'lints' }}
         id: build-tests
         timeout-minutes: 90
         working-directory: src
@@ -270,14 +259,13 @@ jobs:
           trap 'kill "$resources" 2>/dev/null || true' EXIT
           cargo nextest run --locked ${{ matrix.packages }} ${{ matrix.targets }} \
             --no-run --build-jobs 1 \
-            --config 'profile.test.package."jni@0.22.4".opt-level=0' \
             --config 'profile.test.package.concat.codegen-units=256' 2>&1 | tee build-tests.log
       # CONCAT_REQUIRE_GPU: the GPU tests fail rather than skip when no
       # adapter is usable, so the parity suite is known to have run. The
       # report and the log are kept when it fails (the last step). The
       # corpus is left to the step after this one.
       - name: Run the tests
-        if: matrix.task != 'lints'
+        if: ${{ !cancelled() && matrix.task != 'lints' && steps.build-tests.outcome == 'success' }}
         timeout-minutes: 20
         working-directory: src
         env:
@@ -285,12 +273,9 @@ jobs:
         run: |
           set -o pipefail
           status=0
-          # The Android shell test target can be empty on Linux.
           cargo nextest run --locked ${{ matrix.packages }} ${{ matrix.targets }} \
             --build-jobs 1 --profile ci \
-            --config 'profile.test.package."jni@0.22.4".opt-level=0' \
             --config 'profile.test.package.concat.codegen-units=256' \
-            --no-tests ${{ matrix.task == 'android-shell' && 'warn' || 'fail' }} \
             -E 'not package(concat-corpus)' 2>&1 | tee nextest-workspace.log || status=$?
           mv target/nextest/ci/junit.xml target/nextest/ci/junit-workspace.xml 2>/dev/null || true
           exit "$status"
@@ -308,7 +293,6 @@ jobs:
           set -o pipefail
           status=0
           cargo nextest run --locked ${{ matrix.packages }} --build-jobs 1 --profile ci \
-            --config 'profile.test.package."jni@0.22.4".opt-level=0' \
             --config 'profile.test.package.concat.codegen-units=256' \
             -E 'package(concat-corpus)' 2>&1 | tee nextest-corpus.log || status=$?
           mv target/nextest/ci/junit.xml target/nextest/ci/junit-corpus.xml 2>/dev/null || true
@@ -316,39 +300,19 @@ jobs:
       # The engine and editor groups each run their documentation tests.
       # Reuse the normal editor library compiled for the binary tests.
       - name: Run the documentation's examples
-        if: matrix.task == 'tests' || matrix.task == 'editor-bin'
+        if: ${{ !cancelled() && (matrix.task == 'tests' || matrix.task == 'editor-bin') && steps.build-tests.outcome == 'success' }}
         timeout-minutes: 10
         working-directory: src
         run: |
           cargo test --locked ${{ matrix.packages }} --doc -j 1 \
-            --config 'profile.test.package."jni@0.22.4".opt-level=0' \
             --config 'profile.test.package.concat.codegen-units=256'
-      # The gRPC transport is a feature nothing else in the workspace turns
-      # on, so it is linted and tested here on its own. See concat-server.
-      - name: Clippy (gRPC)
-        if: matrix.task == 'lints'
-        timeout-minutes: 10
-        working-directory: src
-        run: |
-          set -o pipefail
-          cargo clippy -p concat-server -p concat-cli --features grpc --all-targets -- -D warnings 2>&1 | tee clippy-grpc.log
-      - name: Run the gRPC tests
-        if: matrix.task == 'tests'
-        timeout-minutes: 10
-        working-directory: src
-        run: |
-          set -o pipefail
-          status=0
-          cargo nextest run -p concat-server --features grpc --profile ci 2>&1 | tee nextest-grpc.log || status=$?
-          mv target/nextest/ci/junit.xml target/nextest/ci/junit-grpc.xml 2>/dev/null || true
-          exit "$status"
 
       # A job's log needs a signed-in session to read; annotations do not.
       # The cargo steps above tee their output, and this turns the
       # failures in it into annotations on the run (scripts/ci/annotate.py).
       - name: Failures to annotations (failure only)
         if: failure()
-        run: python3 scripts/ci/annotate.py src/clippy.log src/clippy-window.log src/clippy-shell.log src/build-tests.log src/nextest-workspace.log src/nextest-corpus.log src/clippy-grpc.log src/nextest-grpc.log
+        run: python3 scripts/ci/annotate.py src/clippy.log src/clippy-window.log src/build-tests.log src/nextest-workspace.log src/nextest-corpus.log
 
       - name: Keep the test report (failure only)
         if: ${{ failure() && matrix.task != 'lints' }}
@@ -373,9 +337,9 @@ jobs:
   # above; macOS and Windows used to be compiled only by a release tag,
   # which is where a broken platform path was found. Windows runs the
   # tests, because it is a primary desktop and its own failures (files
-  # held open, FFmpeg's filter threads) only show there; macOS is checked,
-  # not tested, and is tested where it is developed. Neither runner has a
-  # GPU. Windows has WARP, a software adapter, which the parity suite runs
+  # held open, FFmpeg's filter threads) only show there. macOS compiles the
+  # workspace, runs the corpus and covers MCP when Linux is skipped. Neither
+  # runner has a GPU. Windows has WARP, a software adapter, which the parity suite runs
   # on and the cards test does not: a hundred cards on WARP ran past the
   # ninety minutes every time (see cards.rs), so without CONCAT_REQUIRE_GPU
   # it skips there and runs on Linux's lavapipe above.
@@ -384,7 +348,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.skip_windows && '[{"os":"macos-26","verb":"Compiles"}]' || '[{"os":"macos-26","verb":"Compiles"},{"os":"windows-2022","verb":"Tests"}]') }}
+        # Compile and run the corpus on macOS. Ordinary CI also tests
+        # Windows 10 and the Windows 11 AAC encoder.
+        include: ${{ fromJSON(inputs.skip_windows && '[{"os":"macos-26","verb":"Compiles"},{"os":"macos-26","verb":"Corpus"}]' || '[{"os":"macos-26","verb":"Compiles"},{"os":"windows-2022","verb":"Tests"},{"os":"windows-2025","verb":"Sound"},{"os":"macos-26","verb":"Corpus"}]') }}
     runs-on: ${{ matrix.os }}
     # Allow the Windows steps to reach their respective timeouts
     # (up to 165 minutes in total), plus runner setup and reporting.
@@ -463,18 +429,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src
-          key: check-${{ matrix.os }}
+          key: check-${{ matrix.os }}-${{ matrix.verb }}
           cache-on-failure: true
       # macOS: everything but the window's own tests, then those alone.
       # Each rustc that reads the window's generated UI takes 7.5 GB and
       # this runner has 7, so --all-targets, which reads it as the library
       # and as the library's tests at once, swapped for 40 minutes and then
-      # past 45. Here only one is ever in memory: the library is checked
-      # as the Android shell's dependency in the first step, and in test
-      # mode (--profile test: its code and its tests in one rustc) in the
-      # second.
+      # past 45. Here only one is in memory at a time: the library is
+      # checked for the binary first, then in test mode.
       - name: Check
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS' && matrix.verb == 'Compiles'
         # A cold build of the generated window exceeded 45 minutes on macOS.
         timeout-minutes: 75
         working-directory: src
@@ -483,12 +447,30 @@ jobs:
           cargo check --workspace --exclude concat --all-targets 2>&1 | tee check.log
           cargo check -p concat --bins 2>&1 | tee -a check.log
       - name: Check the window's tests
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.verb == 'Compiles'
         timeout-minutes: 30
         working-directory: src
         run: |
           set -o pipefail
           cargo check -p concat --lib --profile test 2>&1 | tee check-window.log
+
+      - name: MCP unit tests (macOS)
+        if: runner.os == 'macOS' && matrix.verb == 'Compiles' && inputs.skip_linux
+        timeout-minutes: 25
+        working-directory: src
+        run: |
+          set -o pipefail
+          cargo test -p concat-mcp --lib --locked 2>&1 | tee mcp-tests.log
+
+      # By the package, with cargo's own runner: nothing else is built in
+      # this job, so there is no workspace build for it to disagree with.
+      - name: The corpus (macOS)
+        if: runner.os == 'macOS' && matrix.verb == 'Corpus'
+        timeout-minutes: 60
+        working-directory: src
+        run: |
+          set -o pipefail
+          cargo test -p concat-corpus 2>&1 | tee nextest-corpus.log
 
       # Windows: compile, then run, then the one scenario that has hung
       # here on its own. Each step has its own timeout, so a red run says
@@ -500,7 +482,7 @@ jobs:
       # with a longer budget for the sequential build.
       - name: Build the tests (Windows)
         id: build-tests
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.verb == 'Tests'
         timeout-minutes: 90
         working-directory: src
         shell: bash
@@ -508,7 +490,7 @@ jobs:
           set -o pipefail
           cargo nextest run --workspace --no-run --build-jobs 1 2>&1 | tee build-tests.log
       - name: Run the tests (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.verb == 'Tests'
         timeout-minutes: 30
         working-directory: src
         shell: bash
@@ -517,6 +499,21 @@ jobs:
           cargo nextest run --workspace --build-jobs 1 --profile ci \
             -E 'not test(=every_edit_still_exports) and not package(concat-corpus)' 2>&1 | tee nextest-workspace.log || status=$?
           mv target/nextest/ci/junit.xml target/nextest/ci/junit-workspace.xml 2>/dev/null || true
+          exit "$status"
+      # What this Windows' AAC encoder does with a sound's start, said in
+      # the log whether or not anything fails, then every test of the
+      # media crate: the saved sound's first frame among them.
+      - name: The media tests (Windows 11)
+        if: runner.os == 'Windows' && matrix.verb == 'Sound'
+        timeout-minutes: 45
+        working-directory: src
+        shell: bash
+        run: |
+          status=0
+          cargo nextest run -p concat-media --build-jobs 2 --profile ci --no-capture \
+            -E 'test(windows_encoder_is_measured)' 2>&1 | tee nextest-encoder.log || status=$?
+          cargo nextest run -p concat-media --build-jobs 2 --profile ci 2>&1 | tee nextest-sound.log || status=$?
+          mv target/nextest/ci/junit.xml target/nextest/ci/junit-sound.xml 2>/dev/null || true
           exit "$status"
       # The corpus, as on Linux: its own step and timeout, on WARP, which
       # is slower than lavapipe, hence the longer one. Runs whether or
@@ -554,20 +551,20 @@ jobs:
         run: |
           python=python3
           command -v python3 >/dev/null 2>&1 || python=python
-          "$python" scripts/ci/annotate.py src/check.log src/check-window.log src/build-tests.log src/nextest-workspace.log src/nextest-corpus.log src/nextest-every-edit.log
+          "$python" scripts/ci/annotate.py src/check.log src/check-window.log src/mcp-tests.log src/build-tests.log src/nextest-workspace.log src/nextest-corpus.log src/nextest-every-edit.log src/nextest-sound.log
       - name: Keep the test report (failure only)
         if: failure() && runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-report-windows
+          name: test-report-${{ matrix.os }}
           path: |
             src/target/nextest/ci/*.xml
             src/nextest-*.log
           if-no-files-found: ignore
       - name: Keep the corpus report (failure only)
-        if: failure() && runner.os == 'Windows'
+        if: failure() && (runner.os == 'Windows' || matrix.verb == 'Corpus')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: corpus-windows
+          name: corpus-${{ matrix.os }}
           path: src/target/corpus/
           if-no-files-found: ignore

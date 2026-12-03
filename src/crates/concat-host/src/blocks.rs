@@ -11,11 +11,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use concat_effects::Catalogue;
-use concat_project::{
-    Project,
+use concat_doc::{
     commands::blocks::{self, Block},
+    model::Model,
 };
+use concat_effects::Catalogue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -62,6 +62,12 @@ pub enum Error {
     },
     /// The native document or its placement is invalid.
     Model(blocks::Error),
+}
+
+impl From<blocks::Error> for Error {
+    fn from(error: blocks::Error) -> Self {
+        Self::Model(error)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,33 +136,36 @@ pub fn save(
         return Err(Error::EmptyName);
     }
     let effects = effect_versions(&block, catalogue)?;
-    for path in block.files_mut() {
+    block.map_files::<Error>(|path| {
         let resolved = source_project.join(path.as_str());
         if !resolved.is_file() {
             return Err(Error::DamagedAsset(file_name(path)));
         }
         *path = resolved.to_str().ok_or(Error::InvalidBundle)?.to_owned();
-    }
+        Ok(())
+    })?;
     let folder = NewDirectory::create(&library(config))?;
     let assets_dir = folder.path.join(ASSETS);
     fs::create_dir(&assets_dir).map_err(|error| file_error(&assets_dir, error))?;
     let mut paths = HashMap::<String, String>::new();
     let mut assets = BTreeMap::new();
-    for (index, source) in block.files_mut().enumerate() {
+    block.map_files::<Error>(|source| {
         if let Some(relative) = paths.get(source) {
             source.clone_from(relative);
-            continue;
+            return Ok(());
         }
+        let index = assets.len();
         let relative = crate::templates::bundle_file(&assets_dir, &format!("asset{index}"), source)
             .map_err(Error::File)?;
         assets.insert(relative.clone(), digest(&folder.path.join(&relative))?);
         paths.insert(source.clone(), relative.clone());
         *source = relative;
-    }
+        Ok(())
+    })?;
     let manifest = Manifest {
         version: VERSION,
         name: name.to_owned(),
-        document: block.document(name),
+        document: block.document(),
         assets,
         effects,
     };
@@ -184,7 +193,7 @@ pub fn prepare(
     config: &Path,
     id: &str,
     destination: &Path,
-    project: &Project,
+    project: &Model,
     catalogue: &Catalogue,
 ) -> Result<PreparedBlock, Error> {
     let (manifest, mut block) = read(config, id)?;
@@ -212,7 +221,7 @@ pub fn prepare(
     }
     let mut copies = existing_fonts(&block, &manifest.assets, project)?;
 
-    let references: BTreeSet<_> = block.files_mut().map(|ref_path| ref_path.clone()).collect();
+    let references: BTreeSet<_> = block.files().map(str::to_owned).collect();
     let outstanding = references
         .iter()
         .any(|relative| !copies.contains_key(relative));
@@ -238,24 +247,25 @@ pub fn prepare(
             );
         }
     }
-    for path in block.files_mut() {
+    block.map_files::<Error>(|path| {
         path.clone_from(copies.get(path).ok_or(Error::InvalidBundle)?);
-    }
+        Ok(())
+    })?;
     Ok(PreparedBlock { block, files })
 }
 
 fn existing_fonts(
     block: &Block,
     assets: &BTreeMap<String, String>,
-    project: &Project,
+    project: &Model,
 ) -> Result<HashMap<String, String>, Error> {
     let mut found = HashMap::new();
     for font in &project.fonts {
         let mut saved = block
-            .project()
+            .model()
             .fonts
             .iter()
-            .filter(|other| other.family == font.family)
+            .filter(|other| blocks::font_family(&other.family) == blocks::font_family(&font.family))
             .peekable();
         if saved.peek().is_none() {
             continue;
@@ -298,9 +308,18 @@ fn read(config: &Path, id: &str) -> Result<(Manifest, Block), Error> {
     if manifest.version != VERSION || manifest.name.trim().is_empty() {
         return Err(Error::InvalidBundle);
     }
-    let mut block = Block::from_document(&manifest.document).map_err(Error::Model)?;
-    let references: BTreeSet<_> = block.files_mut().map(|path| path.clone()).collect();
-    if references.iter().ne(manifest.assets.keys()) {
+    let block = if concat_import::is_earlier_edit(&manifest.document) {
+        let (document, _) = concat_import::import_project(&manifest.document.to_string())
+            .map_err(|_| Error::InvalidBundle)?;
+        Block::from_project(&document)?
+    } else {
+        Block::from_document(&manifest.document)?
+    };
+    let references: BTreeSet<_> = block.files().collect();
+    if references
+        .into_iter()
+        .ne(manifest.assets.keys().map(String::as_str))
+    {
         return Err(Error::InvalidBundle);
     }
     Ok((manifest, block))
@@ -343,12 +362,11 @@ fn asset_path(root: &Path, relative: &str) -> Result<PathBuf, Error> {
 }
 
 fn card(id: String, name: String, block: &Block) -> Card {
-    let timeline = block.project().active();
     Card {
         id,
         name,
-        clips: timeline.clips.len(),
-        seconds: timeline.duration(),
+        clips: block.clip_count(),
+        seconds: block.span(),
     }
 }
 
@@ -429,18 +447,52 @@ impl Drop for NewDirectory {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use concat_project::{
-        Command, Editor,
-        model::{
-            AppliedFilter, Clip, ClipKey, ClipKind, KeyEase, KeyProperty, MediaItem, MediaKind,
-        },
+    use concat_doc::{
+        Document, Tick,
+        commands::Command,
+        model::{Content, Frame, ItemId},
     };
+    use serde_json::json;
+
+    use crate::session::{ProjectSettings, Session};
 
     use super::*;
 
-    fn source(directory: &Path) -> Project {
+    fn earlier_project(path: &str, with_effect: bool) -> Value {
+        let effects = if with_effect {
+            json!([{"id": "example.uninstalled"}])
+        } else {
+            json!([])
+        };
+        json!({
+            "concat": "0.2.12",
+            "version": 1,
+            "activeTimelineId": "TL1",
+            "timelines": [{
+                "id": "TL1",
+                "name": "Timeline 1",
+                "tracks": [{"id": "T2"}],
+                "clips": [{
+                    "id": "c3",
+                    "trackId": "T2",
+                    "kind": "video",
+                    "mediaId": "m1",
+                    "name": "Animated take",
+                    "start": 9.0,
+                    "duration": 2.5,
+                    "sourceStart": 1.25,
+                    "keys": [{"property": "scale", "at": 0.25, "value": 1.75}],
+                    "videoEffects": effects,
+                }],
+            }],
+            "media": [
+                {"id": "m1", "path": path, "name": "Take", "kind": "video"},
+                {"id": "m2", "path": "outside.wav", "name": "Excluded", "kind": "audio"},
+            ],
+        })
+    }
+
+    fn source(directory: &Path) -> (Document<Model>, ItemId) {
         fs::create_dir(directory).unwrap();
         fs::write(directory.join("take.mov"), b"material to preserve").unwrap();
         fs::write(
@@ -448,44 +500,34 @@ mod tests {
             b"material outside the selection",
         )
         .unwrap();
+        imported_source(&earlier_project("take.mov", false))
+    }
 
-        let mut project = Project::new();
-        project.media.extend([
-            MediaItem {
-                id: "m1".into(),
-                path: "take.mov".into(),
-                name: "Take".into(),
-                kind: MediaKind::Video,
-                ..Default::default()
+    fn imported_source(earlier: &Value) -> (Document<Model>, ItemId) {
+        let imported = concat_import::import(&earlier.to_string()).unwrap();
+        (
+            imported.document,
+            imported.items[&("TL1".into(), "c3".into())],
+        )
+    }
+
+    fn destination_editor(destination: &Path) -> Session {
+        Session::open(
+            destination.to_str().unwrap(),
+            ProjectSettings {
+                name: "Destination".into(),
+                frame: Frame::hd(),
             },
-            MediaItem {
-                id: "m2".into(),
-                path: "outside.wav".into(),
-                name: "Excluded".into(),
-                kind: MediaKind::Audio,
-                ..Default::default()
-            },
-        ]);
-        let mut clip = Clip::blank("c3", "T2", ClipKind::Video, "Animated take", 9.0, 2.5);
-        clip.media_id = "m1".into();
-        clip.source_start = 1.25;
-        clip.keys.push(ClipKey {
-            property: KeyProperty::Scale,
-            at: 0.25,
-            value: 1.75,
-            ease: KeyEase::LINEAR,
-        });
-        project.active_mut().clips.push(Arc::new(clip));
-        project
+        )
+        .unwrap()
     }
 
     #[test]
     fn file_survives_moved_source_and_one_undo_removes_the_block() {
         let workspace = tempfile::tempdir().unwrap();
         let source_dir = workspace.path().join("source");
-        let project = source(&source_dir);
-        let selection = ["c3".to_owned()];
-        let block = Block::capture(&project, &selection).unwrap();
+        let (project, selected) = source(&source_dir);
+        let block = Block::capture(&project, &[selected]).unwrap();
         let config = workspace.path().join("config");
         let catalogue = Catalogue::new();
         let saved = save(&config, &source_dir, "Clip block", block, &catalogue).unwrap();
@@ -495,47 +537,39 @@ mod tests {
         fs::rename(&source_dir, workspace.path().join("relocated")).unwrap();
 
         let destination = workspace.path().join("destination");
-        let mut editor = Editor::new();
-        let before = editor.project().clone();
+        let mut editor = destination_editor(&destination);
+        let before = editor.document();
         let prepared = prepare(&config, &saved.id, &destination, &before, &catalogue).unwrap();
+        let start = Tick::from_display_seconds(3.5).unwrap();
         let edit = editor
-            .apply(Command::InsertBlock {
+            .apply(&Command::InsertBlock {
                 block: Box::new(prepared.block().clone()),
-                start: 3.5,
+                start,
             })
             .unwrap();
         prepared.keep();
-        assert!(edit.applied);
-        assert_eq!(
-            editor.project().active().tracks.len(),
-            before.active().tracks.len() + 1
-        );
-        let inserted = editor
-            .project()
-            .active()
-            .clip(&edit.created_id.unwrap())
-            .unwrap();
-        let original = project.active().clip("c3").unwrap();
-        assert_eq!(inserted.start, 3.5);
-        assert_eq!(inserted.duration, original.duration);
-        assert_eq!(inserted.source_start, original.source_start);
-        assert_eq!(inserted.keys, original.keys);
-        let file = PathBuf::from(
-            &editor
-                .project()
-                .media_by_id(&inserted.media_id)
-                .unwrap()
-                .path,
-        );
+        assert!(edit.changes.is_some());
+        let after = editor.document();
+        assert_eq!(after.lanes.len(), before.lanes.len() + 1);
+        let inserted_id = edit.applied.created.unwrap().typed::<ItemId>().unwrap();
+        let inserted = after.items.get(inserted_id).unwrap();
+        let original = project.items.get(selected).unwrap();
+        assert_eq!(inserted.start, start);
+        assert_eq!(inserted.len, original.len);
+        assert_eq!(inserted.offset, original.offset);
+        assert_eq!(inserted.picture.scale, original.picture.scale);
+        let Content::Media(cut) = &inserted.content else {
+            panic!("the inserted item should still use the packaged media");
+        };
+        let file = PathBuf::from(&after.media.get(cut.media).unwrap().path);
         assert!(file.starts_with(&destination));
         assert_eq!(fs::read(&file).unwrap(), b"material to preserve");
 
-        let after = editor.project().clone();
-        editor.undo();
-        assert_eq!(*editor.project(), before);
+        editor.undo().unwrap();
+        assert_eq!(*editor.document(), *before);
         assert!(!editor.can_undo());
-        editor.redo();
-        assert_eq!(*editor.project(), after);
+        editor.redo().unwrap();
+        assert_eq!(*editor.document(), *after);
         assert!(file.is_file());
     }
 
@@ -543,29 +577,17 @@ mod tests {
     fn missing_effect_and_modified_asset_are_refused_before_destination_writes() {
         let workspace = tempfile::tempdir().unwrap();
         let source_dir = workspace.path().join("source");
-        let mut project = source(&source_dir);
-        let selection = ["c3".to_owned()];
+        let (project, selected) = source(&source_dir);
         let config = workspace.path().join("config");
         let catalogue = Catalogue::new();
-        project
-            .active_mut()
-            .clip_mut("c3")
-            .unwrap()
-            .video_effects
-            .push(AppliedFilter::new("example.uninstalled"));
-        let block = Block::capture(&project, &selection).unwrap();
+        let (with_effect, effect_item) = imported_source(&earlier_project("take.mov", true));
+        let block = Block::capture(&with_effect, &[effect_item]).unwrap();
         assert!(
             matches!(save(&config, &source_dir, "Needs effect", block, &catalogue), Err(Error::MissingEffect(id)) if id == "example.uninstalled")
         );
         assert!(!config.exists());
 
-        project
-            .active_mut()
-            .clip_mut("c3")
-            .unwrap()
-            .video_effects
-            .clear();
-        let block = Block::capture(&project, &selection).unwrap();
+        let block = Block::capture(&project, &[selected]).unwrap();
         let saved = save(&config, &source_dir, "Clip block", block, &catalogue).unwrap();
         let assets = library(&config).join(&saved.id).join(ASSETS);
         let stored = fs::read_dir(&assets)
@@ -581,11 +603,53 @@ mod tests {
                 &config,
                 &saved.id,
                 &destination,
-                &Project::new(),
+                &destination_editor(&destination).document(),
                 &catalogue
             ),
             Err(Error::DamagedAsset(_))
         ));
         assert!(!destination.exists());
+    }
+
+    #[test]
+    fn a_bundle_saved_with_the_earlier_document_is_still_available() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = workspace.path();
+        let id = "block-1";
+        let root = library(config).join(id);
+        fs::create_dir_all(root.join(ASSETS)).unwrap();
+        let relative = "assets/asset0.mov";
+        let asset = root.join(relative);
+        fs::write(&asset, b"from an earlier release").unwrap();
+        let mut document = earlier_project(relative, false);
+        document["media"].as_array_mut().unwrap().truncate(1);
+        document["timelines"][0]["clips"][0]["start"] = json!(0.0);
+        let manifest = Manifest {
+            version: VERSION,
+            name: "Earlier block".into(),
+            document,
+            assets: BTreeMap::from([(relative.into(), digest(&asset).unwrap())]),
+            effects: BTreeMap::new(),
+        };
+        fs::write(root.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let cards = list(config);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].name, "Earlier block");
+        assert_eq!(cards[0].clips, 1);
+        assert_eq!(cards[0].seconds, 2.5);
+        let destination = workspace.path().join("destination");
+        let editor = destination_editor(&destination);
+        let prepared = prepare(
+            config,
+            id,
+            &destination,
+            &editor.document(),
+            &Catalogue::new(),
+        )
+        .expect("an earlier bundle still inserts");
+        let copy = PathBuf::from(prepared.block().files().next().unwrap());
+        assert!(copy.starts_with(destination));
+        assert_eq!(fs::read(copy).unwrap(), b"from an earlier release");
     }
 }

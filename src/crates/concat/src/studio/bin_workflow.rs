@@ -4,8 +4,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use concat_project::Command;
-use concat_project::model::{Background, Clip, Project};
+use concat_doc::commands::Command;
+use concat_doc::model::{Content, Item, MediaId, Model, SequenceId};
+
+use crate::doc_view;
 use slint::ComponentHandle;
 
 use crate::format::frames_timecode;
@@ -123,11 +125,7 @@ impl Studio {
                 .binary_search_by(|file| file.as_path().cmp(path))
                 .is_ok()
             && !state.pending.contains(path)
-            && !self
-                .project()
-                .media
-                .iter()
-                .any(|media| Path::new(&media.path) == path)
+            && !doc_view::bin(self.committed()).any(|(_, media)| Path::new(&media.path) == path)
     }
 
     pub(crate) fn toggle_incoming_file(&mut self, path: &str) {
@@ -195,7 +193,10 @@ impl Studio {
     }
 
     pub(crate) fn show_media_uses(&mut self, id: &str) {
-        if self.project().media_by_id(id).is_none() {
+        if doc_view::parse(id)
+            .and_then(|id| doc_view::media(self.committed(), id))
+            .is_none()
+        {
             return;
         }
         self.close_media_workflow();
@@ -204,25 +205,28 @@ impl Studio {
     }
 
     pub(crate) fn jump_to_media_use(&mut self, timeline_id: &str, clip_id: &str) {
-        let Some(media_id) = self.media.workflow.uses_id.as_deref() else {
-            return;
-        };
-        let Some(timeline) = self
-            .project()
-            .timelines
-            .iter()
-            .find(|timeline| timeline.id == timeline_id)
+        let Some(media_id) = self
+            .media
+            .workflow
+            .uses_id
+            .as_deref()
+            .and_then(doc_view::parse)
         else {
             return;
         };
-        let at = if clip_id.is_empty() && shows_image(&timeline.background, media_id) {
+        let Some(sequence) = doc_view::parse::<SequenceId>(timeline_id) else {
+            return;
+        };
+        let model = self.committed();
+        let Some(timeline) = model.sequences.get(sequence) else {
+            return;
+        };
+        let at = if clip_id.is_empty() && timeline.background.media() == Some(media_id) {
             0.0
-        } else if let Some(clip) = timeline
-            .clips
-            .iter()
-            .find(|clip| clip.id == clip_id && clip_uses_media(clip, media_id))
-        {
-            clip.start as f32
+        } else if let Some(clip) = doc_view::item_by(model, clip_id).filter(|clip| {
+            doc_view::sequence_of(model, clip) == Some(sequence) && clip_uses_media(clip, media_id)
+        }) {
+            doc_view::start_s(clip) as f32
         } else {
             return;
         };
@@ -235,11 +239,9 @@ impl Studio {
         }
         self.pause();
         self.stop_glide();
-        if self.timeline().id != timeline_id {
-            self.apply(Command::SelectTimeline {
-                timeline_id: timeline_id.to_owned(),
-            });
-            if self.timeline().id != timeline_id {
+        if doc_view::showing(self.committed()) != Some(sequence) {
+            self.apply(Command::SelectTimeline { sequence });
+            if doc_view::showing(self.committed()) != Some(sequence) {
                 return;
             }
         }
@@ -264,11 +266,8 @@ impl Studio {
         ui.set_inbox_open(state.inbox_open);
         ui.set_can_show_uses(self.media.selected.len() == 1);
         if state.inbox_open {
-            let imported: HashSet<_> = self
-                .project()
-                .media
-                .iter()
-                .map(|media| Path::new(&media.path))
+            let imported: HashSet<_> = doc_view::bin(self.committed())
+                .map(|(_, media)| Path::new(&media.path))
                 .collect();
             let rows: Vec<_> = state
                 .files
@@ -303,12 +302,13 @@ impl Studio {
         let media = state
             .uses_id
             .as_deref()
-            .and_then(|id| self.project().media_by_id(id));
+            .and_then(doc_view::parse)
+            .and_then(|id| doc_view::media(self.committed(), id).map(|media| (id, media)));
         ui.set_uses_open(media.is_some());
-        if let Some(media) = media {
+        if let Some((id, media)) = media {
             let revision = self.edit_revision();
             if state.uses_revision.get() != Some(revision) {
-                sync(&state.uses_rows, media_uses(self.project(), &media.id));
+                sync(&state.uses_rows, media_uses(self.committed(), id));
                 state.uses_revision.set(Some(revision));
             }
             ui.set_uses_name(media.name.as_str().into());
@@ -338,28 +338,25 @@ fn scan_folder(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn shows_image(background: &Background, id: &str) -> bool {
-    matches!(background, Background::Image { media_id } if media_id == id)
+fn clip_uses_media(clip: &Item, id: MediaId) -> bool {
+    clip.picture
+        .background
+        .as_ref()
+        .and_then(|background| background.media())
+        == Some(id)
+        || matches!(&clip.content, Content::Media(cut)
+            if cut.media == id || cut.enhanced.as_ref().is_some_and(|copy| copy.copy == id))
 }
 
-fn clip_uses_media(clip: &Clip, id: &str) -> bool {
-    clip.media_id == id
-        || clip
-            .background
-            .as_ref()
-            .is_some_and(|background| shows_image(background, id))
-        || clip
-            .enhanced
-            .as_ref()
-            .is_some_and(|copy| copy.original == id || copy.copy == id)
-}
-
-fn media_uses(project: &Project, id: &str) -> Vec<MediaUseData> {
+fn media_uses(model: &Model, id: MediaId) -> Vec<MediaUseData> {
     let mut uses = Vec::new();
-    for timeline in &project.timelines {
-        let rate = timeline.video.rate() as f32;
+    for &sequence in &model.view.tabs {
+        let Some(timeline) = model.sequences.get(sequence) else {
+            continue;
+        };
+        let rate = timeline.frame.rate.display_per_second() as f32;
         let row = |clip_id: &str, name: &str, start: f64, end: f64| MediaUseData {
-            timeline_id: timeline.id.as_str().into(),
+            timeline_id: doc_view::text(sequence),
             timeline_name: crate::i18n::timeline_label(&timeline.name).into(),
             clip_id: clip_id.into(),
             label: name.into(),
@@ -370,96 +367,112 @@ fn media_uses(project: &Project, id: &str) -> Vec<MediaUseData> {
             )
             .into(),
         };
-        if shows_image(&timeline.background, id) {
-            uses.push(row("", "", 0.0, timeline.duration()));
+        let mut clips = doc_view::items_of(model, sequence);
+        if timeline.background.media() == Some(id) {
+            let duration = clips
+                .iter()
+                .map(|(_, clip)| doc_view::end_s(clip))
+                .fold(0.0, f64::max);
+            uses.push(row("", "", 0.0, duration));
         }
-        let mut clips: Vec<_> = timeline
-            .clips
-            .iter()
-            .filter(|clip| clip_uses_media(clip, id))
-            .collect();
-        clips.sort_by(|left, right| {
-            left.start
-                .total_cmp(&right.start)
-                .then(left.id.cmp(&right.id))
-        });
-        uses.extend(
-            clips
-                .into_iter()
-                .map(|clip| row(&clip.id, &clip.name, clip.start, clip.start + clip.duration)),
-        );
+        clips.retain(|(_, clip)| clip_uses_media(clip, id));
+        clips.sort_by_key(|(id, clip)| (clip.start, *id));
+        uses.extend(clips.into_iter().map(|(id, clip)| {
+            row(
+                &id.to_string(),
+                &clip.name,
+                doc_view::start_s(clip),
+                doc_view::end_s(clip),
+            )
+        }));
     }
     uses
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use concat_project::model::{Enhanced, Timeline, VideoSettings};
+    use concat_doc::{
+        Rate, TickDur,
+        model::{Background, Enhanced, Frame, Lane, MediaCut, OrderKey, Sequence},
+    };
 
     use super::*;
 
     #[test]
     fn media_usage_spans_are_sorted_across_timelines_and_keep_the_local_frame_rate() {
-        let mut project = Project::new();
-        let image = Background::Image {
-            media_id: "m1".into(),
+        let mut model = Model::default();
+        let main = "tl1".parse().unwrap();
+        let other = "tl2".parse().unwrap();
+        let first = "t1".parse().unwrap();
+        let second = "t2".parse().unwrap();
+        let image_id = "m1".parse().unwrap();
+        let image = Background::Image(image_id);
+        let mut second_timeline = Sequence::new("Other", Frame::hd());
+        second_timeline.frame.rate = Rate::FPS_24;
+        second_timeline.background = image.clone();
+        model
+            .sequences
+            .insert(main, Sequence::new("Main", Frame::hd()))
+            .unwrap();
+        model.sequences.insert(other, second_timeline).unwrap();
+        model.view.tabs = vec![main, other];
+        model
+            .lanes
+            .insert(first, Lane::new(main, OrderKey::middle()))
+            .unwrap();
+        model
+            .lanes
+            .insert(second, Lane::new(other, OrderKey::middle()))
+            .unwrap();
+        let clip = |lane, start, content| {
+            Item::new(lane, doc_view::tick(start), doc_view::len(1.0), content)
         };
-        let describe = |id: &str, start| Clip {
-            id: id.into(),
-            media_id: "m1".into(),
-            start,
-            ..Clip::default()
-        };
-        let main = project.active_mut();
-        main.clips.extend([
-            Arc::new(describe("later", 6.0)),
-            Arc::new(Clip {
-                id: "unrelated".into(),
-                ..Clip::default()
+        model
+            .items
+            .insert(
+                "c1".parse().unwrap(),
+                clip(first, 6.0, Content::Media(MediaCut::whole(image_id))),
+            )
+            .unwrap();
+        model
+            .items
+            .insert("c2".parse().unwrap(), clip(first, 3.0, Content::Layer))
+            .unwrap();
+        model
+            .items
+            .insert(
+                "c3".parse().unwrap(),
+                clip(first, 1.0, Content::Media(MediaCut::whole(image_id))),
+            )
+            .unwrap();
+        let enhanced = MediaCut {
+            enhanced: Some(Enhanced {
+                copy: "m2".parse().unwrap(),
+                copy_start: TickDur::ZERO,
+                on: true,
             }),
-            Arc::new(describe("earlier", 1.0)),
-        ]);
-        let other = Timeline {
-            id: "other".into(),
-            background: image.clone(),
-            video: VideoSettings {
-                rate_num: 24,
-                ..VideoSettings::default()
-            },
-            clips: vec![
-                Arc::new(Clip {
-                    id: "enhanced".into(),
-                    start: 2.5,
-                    enhanced: Some(Enhanced {
-                        original: "m1".into(),
-                        copy: "m2".into(),
-                        on: true,
-                        offset: 0.0,
-                    }),
-                    ..Clip::default()
-                }),
-                Arc::new(Clip {
-                    id: "backdrop".into(),
-                    start: 4.0,
-                    background: Some(image),
-                    ..Clip::default()
-                }),
-            ],
-            ..Timeline::default()
+            ..MediaCut::whole(image_id)
         };
-        project.timelines.push(Arc::new(other));
-        let rows = media_uses(&project, "m1");
+        model
+            .items
+            .insert(
+                "c4".parse().unwrap(),
+                clip(second, 2.5, Content::Media(enhanced)),
+            )
+            .unwrap();
+        let mut backdrop = clip(second, 4.0, Content::Layer);
+        backdrop.picture.background = Some(image);
+        model.items.insert("c5".parse().unwrap(), backdrop).unwrap();
+        let rows = media_uses(&model, image_id);
         assert_eq!(
             rows.iter()
                 .map(|row| row.clip_id.as_str())
                 .collect::<Vec<_>>(),
-            ["earlier", "later", "", "enhanced", "backdrop"]
+            ["c3", "c1", "", "c4", "c5"]
         );
-        assert_eq!(rows[2].timeline_id.as_str(), "other");
+        assert_eq!(rows[2].timeline_id.as_str(), "tl2");
         assert_eq!(rows[2].timecode.as_str(), "00:00:00:00 – 00:00:05:00");
         assert_eq!(rows[3].timecode.as_str(), "00:00:02:12 – 00:00:03:12");
-        assert!(media_uses(&project, "missing").is_empty());
+        assert!(media_uses(&model, "m9".parse().unwrap()).is_empty());
     }
 }
